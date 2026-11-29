@@ -184,6 +184,9 @@ func (s *ReceiptDeliveryService) send(ctx context.Context, storeID, orderID uuid
 			}
 			err = s.email.EnqueueTx(ctx, tx, storeID, mailer.TemplateReceipt, to, "", ref, d)
 		case "whatsapp":
+			if ferr := requireFeatureFlagTx(ctx, tx, storeID, FeatureWhatsApp, ErrWhatsAppDisabled); ferr != nil {
+				return ferr
+			}
 			// Template parameters, one per line: {{1}} store, {{2}} order number, {{3}} link.
 			err = s.messages.EnqueueWhatsAppTx(ctx, tx, storeID, to, "receipt", order.StoreName+"\n"+order.OrderNumber+"\n"+link.URL, ref)
 		case "sms":

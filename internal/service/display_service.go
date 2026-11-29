@@ -94,6 +94,15 @@ func (s *DisplayService) CreateToken(ctx context.Context, actor *AuthenticatedSt
 	storeID := actor.Staff.Store.ID
 	out := &DisplayToken{ID: uuid.New(), Name: name, CreatedAt: s.nowFunc().UTC()}
 	err = database.WithTenantTx(ctx, s.db, storeID, func(tx *sqlx.Tx) error {
+		if err := requireFeatureFlagTx(ctx, tx, storeID, FeatureQueueDisplay, ErrQueueDisplayDisabled); err != nil {
+			return err
+		}
+		if err := ensurePlanSupportsKDSQueueTV(ctx, tx, storeID); err != nil {
+			return err
+		}
+		if err := ensurePlanQuota(ctx, tx, storeID, PlanResourceDisplayTokens); err != nil {
+			return err
+		}
 		var active int
 		if err := tx.GetContext(ctx, &active, `SELECT COUNT(*) FROM display_tokens WHERE store_id = $1 AND revoked_at IS NULL`, storeID); err != nil {
 			return err
@@ -174,6 +183,9 @@ func (s *DisplayService) Queue(ctx context.Context, token string) (*QueueView, e
 		if err := s.authTx(ctx, tx, storeID, tokenID, secret); err != nil {
 			return err
 		}
+		if err := requireFeatureFlagTx(ctx, tx, storeID, FeatureQueueDisplay, ErrQueueDisplayDisabled); err != nil {
+			return err
+		}
 		var storeMeta struct {
 			Name     string `db:"name"`
 			Timezone string `db:"timezone"`
@@ -188,8 +200,9 @@ func (s *DisplayService) Queue(ctx context.Context, token string) (*QueueView, e
 			FROM orders o JOIN stores st ON st.id = o.store_id
 			WHERE o.store_id = $1 AND o.status IN ('queued', 'preparing', 'ready')
 			  AND COALESCE(o.queue_number, '') <> ''
-			  AND (o.created_at AT TIME ZONE st.timezone)::date = ($2::timestamptz AT TIME ZONE st.timezone)::date
-			ORDER BY o.created_at
+			  AND ((o.created_at AT TIME ZONE st.timezone)::date = ($2::timestamptz AT TIME ZONE st.timezone)::date
+			       OR o.created_at >= $2::timestamptz - INTERVAL '12 hours')
+			ORDER BY CASE WHEN o.status = 'ready' THEN o.updated_at END DESC NULLS LAST, o.created_at ASC
 			LIMIT 200`, storeID, s.nowFunc().UTC())
 	})
 	if err != nil {

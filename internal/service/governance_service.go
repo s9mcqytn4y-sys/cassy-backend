@@ -724,6 +724,49 @@ func (s *GovernanceService) UpsertStorePaymentCredential(ctx context.Context, ac
 	merchantID := f.text("merchant_id", in.MerchantID, 4, 64)
 	clientKey := f.text("client_key", in.ClientKey, 12, 128)
 	serverKey := strings.TrimSpace(in.ServerKey)
+
+	storeID := actor.Staff.Store.ID
+	userID := actor.Staff.UserID
+
+	var existingCiphertext []byte
+	var existingMasked string
+	var existingLastVerified *time.Time
+	hasNewServerKey := serverKey != ""
+	if !hasNewServerKey {
+		err := database.WithTenantTx(ctx, s.db, storeID, func(tx *sqlx.Tx) error {
+			var row struct {
+				Ciphertext     []byte     `db:"server_key_ciphertext"`
+				Masked         string     `db:"server_key_masked"`
+				LastVerifiedAt *time.Time `db:"last_verified_at"`
+			}
+			qErr := tx.GetContext(ctx, &row, `
+				SELECT server_key_ciphertext, server_key_masked, last_verified_at
+				FROM store_payment_credentials
+				WHERE store_id = $1
+			`, storeID)
+			if errors.Is(qErr, sql.ErrNoRows) {
+				return nil
+			}
+			if qErr != nil {
+				return qErr
+			}
+			existingCiphertext = row.Ciphertext
+			existingMasked = row.Masked
+			existingLastVerified = row.LastVerifiedAt
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if len(existingCiphertext) > 0 {
+			plain, decErr := s.box.Open(existingCiphertext, midtransServerKeyAAD(storeID))
+			if decErr != nil {
+				return nil, fmt.Errorf("failed to decrypt existing store BYOK Midtrans credential: %w", decErr)
+			}
+			serverKey = strings.TrimSpace(plain)
+		}
+	}
+
 	if len(serverKey) < 16 || len(serverKey) > 128 {
 		f.add("server_key", "wajib 16-128 karakter sesuai kunci Midtrans Core API")
 	} else if env == "sandbox" {
@@ -744,9 +787,6 @@ func (s *GovernanceService) UpsertStorePaymentCredential(ctx context.Context, ac
 	if err := f.err(); err != nil {
 		return nil, err
 	}
-
-	storeID := actor.Staff.Store.ID
-	userID := actor.Staff.UserID
 
 	// Strict KYB gate for Production Midtrans BYOK: unverified/trialing tenants may configure
 	// Midtrans Sandbox keys freely for testing, while Production BYOK requires kyb_status = 'verified'.
@@ -788,19 +828,28 @@ func (s *GovernanceService) UpsertStorePaymentCredential(ctx context.Context, ac
 		}
 	}
 
-	ciphertext, err := s.box.Seal(serverKey, midtransServerKeyAAD(storeID))
-	if err != nil {
-		return nil, err
+	ciphertext := existingCiphertext
+	masked := existingMasked
+	if hasNewServerKey || len(ciphertext) == 0 {
+		var sealErr error
+		ciphertext, sealErr = s.box.Seal(serverKey, midtransServerKeyAAD(storeID))
+		if sealErr != nil {
+			return nil, sealErr
+		}
+		masked = secretbox.MaskSecret(serverKey)
 	}
-	masked := secretbox.MaskSecret(serverKey)
 	fallbackStatic := true
 	if in.FallbackStaticQRISEnabled != nil {
 		fallbackStatic = *in.FallbackStaticQRISEnabled
 	}
 	now := s.nowFunc().UTC()
+	lastVerifiedAt := &now
+	if !hasNewServerKey && !in.VerifyLive && existingLastVerified != nil {
+		lastVerifiedAt = existingLastVerified
+	}
 
 	var out domain.StorePaymentCredential
-	err = database.WithTenantTx(ctx, s.db, storeID, func(tx *sqlx.Tx) error {
+	err := database.WithTenantTx(ctx, s.db, storeID, func(tx *sqlx.Tx) error {
 		err := tx.GetContext(ctx, &out, `
 			INSERT INTO store_payment_credentials (
 				store_id, provider, environment, merchant_id, client_key,
@@ -811,7 +860,7 @@ func (s *GovernanceService) UpsertStorePaymentCredential(ctx context.Context, ac
 				$1, 'midtrans', $2, $3, $4,
 				$5, $6, 1,
 				$7, $8, $9,
-				$10, $11, $10
+				$10, $11, $12
 			)
 			ON CONFLICT (store_id) DO UPDATE SET
 				environment = EXCLUDED.environment,
@@ -819,7 +868,7 @@ func (s *GovernanceService) UpsertStorePaymentCredential(ctx context.Context, ac
 				client_key = EXCLUDED.client_key,
 				server_key_ciphertext = EXCLUDED.server_key_ciphertext,
 				server_key_masked = EXCLUDED.server_key_masked,
-				key_version = store_payment_credentials.key_version + 1,
+				key_version = CASE WHEN $13 THEN store_payment_credentials.key_version + 1 ELSE store_payment_credentials.key_version END,
 				validation_status = EXCLUDED.validation_status,
 				is_enabled = EXCLUDED.is_enabled,
 				fallback_static_qris_enabled = EXCLUDED.fallback_static_qris_enabled,
@@ -829,7 +878,7 @@ func (s *GovernanceService) UpsertStorePaymentCredential(ctx context.Context, ac
 			RETURNING store_id, provider, environment, merchant_id, client_key, server_key_masked,
 			          key_version, validation_status, is_enabled, fallback_static_qris_enabled,
 			          last_verified_at, updated_by_user_id, updated_at
-		`, storeID, env, merchantID, clientKey, ciphertext, masked, validationStatus, in.IsEnabled, fallbackStatic, now, userID)
+		`, storeID, env, merchantID, clientKey, ciphertext, masked, validationStatus, in.IsEnabled, fallbackStatic, lastVerifiedAt, userID, now, hasNewServerKey)
 		if err != nil {
 			return err
 		}
@@ -1852,8 +1901,9 @@ func (s *GovernanceService) createClearanceTx(ctx context.Context, tx *sqlx.Tx, 
 		return nil, &ConflictError{Field: "status", Message: "pengajuan penutupan akun sedang berjalan pada masa tenggang"}
 	}
 
-	// Immediately disable BYOK Midtrans new charges when clearance is requested.
+	// Immediately disable BYOK Midtrans and Klikit webhooks when clearance is requested.
 	_, _ = tx.ExecContext(ctx, `UPDATE store_payment_credentials SET is_enabled = false, updated_at = $2 WHERE store_id = $1`, storeID, now)
+	_, _ = tx.ExecContext(ctx, `UPDATE store_klikit_credentials SET is_enabled = false, updated_at = $2 WHERE store_id = $1`, storeID, now)
 	_, _ = tx.ExecContext(ctx, `UPDATE platform_tenant_registry SET byok_midtrans_enabled = false, updated_at = $2 WHERE store_id = $1`, storeID, now)
 
 	err := tx.GetContext(ctx, out, `
@@ -2290,6 +2340,7 @@ func (s *GovernanceService) GetMobileBootstrap(ctx context.Context, actor *Authe
 	paymentInfo.Environment = "sandbox"
 	paymentInfo.ValidationStatus = "unverified"
 	paymentInfo.FallbackStaticQRISEnabled = true
+	var featureFlags map[string]bool
 
 	err := database.WithTenantTx(ctx, s.db, storeID, func(tx *sqlx.Tx) error {
 		// 1. Fetch store_mobile_profiles (Migration 53)
@@ -2327,6 +2378,12 @@ func (s *GovernanceService) GetMobileBootstrap(ctx context.Context, actor *Authe
 		} else if !errors.Is(cErr, sql.ErrNoRows) {
 			return cErr
 		}
+
+		flags, fErr := loadFeatureFlagsTx(ctx, tx, storeID)
+		if fErr != nil {
+			return fErr
+		}
+		featureFlags = flags
 
 		return nil
 	})
@@ -2375,6 +2432,7 @@ func (s *GovernanceService) GetMobileBootstrap(ctx context.Context, actor *Authe
 			Email:       "",
 			Permissions: perms,
 		},
+		Features: featureFlags,
 	}
 
 	return res, nil

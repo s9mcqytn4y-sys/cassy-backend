@@ -16,12 +16,26 @@ import (
 
 const staffContextKey = "mycaffe.staff"
 
+func isPINChangeExemptRoute(path string) bool {
+	return path == "/api/v1/auth/staff/pin/change" ||
+		path == "/api/v1/auth/staff/logout" ||
+		path == "/api/v1/auth/staff/me"
+}
+
 // RequireStaff authenticates the bearer access token against the database. The trusted identity
 // is stored on the request context; handlers must never read store_id or actor ids from the body.
 func (h *AuthHandler) RequireStaff() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		staff := h.authenticate(c)
-		if staff == nil || !h.allowWrite(c, staff) {
+		if staff == nil {
+			return
+		}
+		if staff.PINChangeRequired && !isPINChangeExemptRoute(c.FullPath()) {
+			authError(c, http.StatusForbidden, "PIN_CHANGE_REQUIRED", "Ganti PIN sementara Anda terlebih dahulu sebelum melanjutkan.")
+			c.Abort()
+			return
+		}
+		if !h.allowWrite(c, staff) {
 			return
 		}
 		c.Next()
@@ -35,6 +49,11 @@ func (h *AuthHandler) RequirePermission(p rbac.Permission) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		staff := h.authenticate(c)
 		if staff == nil {
+			return
+		}
+		if staff.PINChangeRequired && !isPINChangeExemptRoute(c.FullPath()) {
+			authError(c, http.StatusForbidden, "PIN_CHANGE_REQUIRED", "Ganti PIN sementara Anda terlebih dahulu sebelum melanjutkan.")
+			c.Abort()
 			return
 		}
 		if !staff.Can(p) {
@@ -317,15 +336,19 @@ func otpError(c *gin.Context, err error) {
 	}
 }
 
-// smsBudget caps public SMS requests per client IP: each one costs money (shared with login failures).
+// smsBudget caps public SMS requests per client IP on a dedicated limiter so OTP requests never lock out POS staff login.
 func (h *AuthHandler) smsBudget(c *gin.Context) bool {
 	ip := c.ClientIP()
-	if h.limiter.Blocked(ip) {
+	lim := h.smsLimiter
+	if lim == nil {
+		lim = h.limiter
+	}
+	if lim.Blocked(ip) {
 		c.Header("Retry-After", "900")
 		authError(c, http.StatusTooManyRequests, "RATE_LIMITED", "Terlalu banyak percobaan. Coba lagi nanti.")
 		return false
 	}
-	h.limiter.RecordFailure(ip)
+	lim.RecordFailure(ip)
 	return true
 }
 

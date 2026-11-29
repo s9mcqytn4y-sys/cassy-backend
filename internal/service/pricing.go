@@ -76,6 +76,8 @@ type OrderCreationInput struct {
 	Items                    []OrderItemInput   `json:"items"`
 	// SalesChannelID prices a delivery-app order at its channel prices (X12-X15); POS only.
 	SalesChannelID *uuid.UUID `json:"sales_channel_id,omitempty"`
+	// ExternalOrderRef records an optional delivery platform reference (e.g. GF-1842, GrabFood/ShopeeFood ID).
+	ExternalOrderRef string `json:"external_order_ref,omitempty"`
 	// CustomerID links a verified customer for the stamp card; RewardItemIndex makes one unit of that item
 	// the stamp card reward (X16, X17). POS only.
 	CustomerID      *uuid.UUID `json:"customer_id,omitempty"`

@@ -317,6 +317,8 @@ func anonymizeStoreTx(ctx context.Context, tx *sqlx.Tx, storeID, actorUserID uui
 			WHERE store_id = $1 AND (customer_name <> '' OR customer_phone IS NOT NULL)`},
 		{"otp_challenges", `UPDATE otp_challenges SET phone = '+99900000000' WHERE store_id = $1 AND phone <> '+99900000000'`},
 		{"account_deletion_challenges", `DELETE FROM account_deletion_challenges WHERE store_id = $1`},
+		{"store_klikit_credentials", `DELETE FROM store_klikit_credentials WHERE store_id = $1`},
+		{"klikit_webhook_inbox", `UPDATE klikit_webhook_inbox SET payload = '{}'::jsonb WHERE store_id = $1 AND payload <> '{}'::jsonb`},
 		{"email_outbox", `UPDATE email_outbox SET to_email = 'deleted@cleared.invalid', to_name = '', reply_to = '',
 			subject = 'cleared', html_body = '', text_body = '',
 			status = CASE WHEN status IN ('pending', 'sending') THEN 'failed' ELSE status END,

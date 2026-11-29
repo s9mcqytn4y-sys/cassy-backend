@@ -319,6 +319,15 @@ func (s *OrderService) createOrderTx(ctx context.Context, tx *sqlx.Tx, trustedSt
 				return fmt.Errorf("failed to record order channel: %w", err)
 			}
 		}
+		if ref := strings.TrimSpace(normalizedInput.ExternalOrderRef); ref != "" {
+			if len(ref) > 64 {
+				ref = ref[:64]
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE orders SET external_order_ref = $3 WHERE store_id = $1 AND id = $2`,
+				trustedStoreID, order.ID, ref); err != nil {
+				return fmt.Errorf("failed to record external order ref: %w", err)
+			}
+		}
 		if normalizedInput.CustomerID != nil {
 			if _, err := tx.ExecContext(ctx, `UPDATE orders SET customer_id = $3, stamp_reward = $4 WHERE store_id = $1 AND id = $2`,
 				trustedStoreID, order.ID, *normalizedInput.CustomerID, normalizedInput.RewardItemIndex != nil); err != nil {

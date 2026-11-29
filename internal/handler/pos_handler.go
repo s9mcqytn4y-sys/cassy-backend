@@ -42,6 +42,7 @@ type POSCreateOrderRequest struct {
 	ExpectedQuoteFingerprint string                   `json:"expected_quote_fingerprint,omitempty"`
 	Notes                    string                   `json:"notes" binding:"max=500"`
 	SalesChannelID           *uuid.UUID               `json:"sales_channel_id"`
+	ExternalOrderRef         string                   `json:"external_order_ref" binding:"max=64"`
 	CustomerID               *uuid.UUID               `json:"customer_id"`
 	RewardItemIndex          *int                     `json:"reward_item_index"`
 	Items                    []service.OrderItemInput `json:"items" binding:"required,min=1,max=100"`
@@ -65,7 +66,8 @@ func (h *POSHandler) CreateOrder(c *gin.Context) {
 		CustomerPhone: req.CustomerPhone, OrderType: req.OrderType, BillingMode: req.BillingMode,
 		ActorUserID: &actorID, ExpectedTotal: req.ExpectedTotal,
 		ExpectedQuoteFingerprint: req.ExpectedQuoteFingerprint, Notes: req.Notes, Items: req.Items, SalesChannelID: req.SalesChannelID,
-		CustomerID: req.CustomerID, RewardItemIndex: req.RewardItemIndex,
+		ExternalOrderRef: req.ExternalOrderRef,
+		CustomerID:       req.CustomerID, RewardItemIndex: req.RewardItemIndex,
 	})
 	if err != nil {
 		orderError(c, err)
@@ -427,6 +429,24 @@ func (h *POSHandler) OverrideStock(c *gin.Context) {
 	c.JSON(http.StatusOK, res)
 }
 
+// ServeOrder handles POST /api/v1/pos/orders/:id/serve (order.pos.create).
+func (h *POSHandler) ServeOrder(c *gin.Context) {
+	if h.operational == nil {
+		authError(c, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Layanan operasional belum aktif.")
+		return
+	}
+	orderID, ok := pathID(c, "id")
+	if !ok {
+		return
+	}
+	res, err := h.operational.ServeOrder(c.Request.Context(), currentStaff(c), orderID)
+	if err != nil {
+		writeOperationalError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, res)
+}
+
 func writeOperationalError(c *gin.Context, err error) {
 	var validation *service.ValidationError
 	switch {
@@ -510,6 +530,10 @@ func writeOperationalError(c *gin.Context, err error) {
 			"code":  "OWNER_PIN_STORE_LIMIT",
 			"error": "Persetujuan PIN Owner diblokir sementara karena terlalu banyak PIN salah di toko ini. Owner sudah diberi tahu lewat email.",
 		})
+	case errors.Is(err, service.ErrStockDisabled):
+		authError(c, http.StatusForbidden, "STOCK_DISABLED", "Fitur manajemen stok tidak aktif di gerai ini.")
+	case errors.Is(err, service.ErrOrderNotServable):
+		authError(c, http.StatusConflict, "ORDER_NOT_SERVABLE", "Pesanan belum lunas atau masih diolah di stasiun dapur.")
 	case errors.Is(err, service.ErrProductNotTracked):
 		c.JSON(http.StatusUnprocessableEntity, gin.H{
 			"code":  "PRODUCT_NOT_TRACKED",

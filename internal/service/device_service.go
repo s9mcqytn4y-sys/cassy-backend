@@ -72,6 +72,14 @@ type DeviceInput struct {
 	Role   *string `json:"role"`
 }
 
+// DeviceProfile is the slim startup response for a paired tablet (role, prefix, and store feature flags)
+// without loading or hashing the full product catalog.
+type DeviceProfile struct {
+	Role     string          `json:"device_role"`
+	Prefix   string          `json:"device_prefix"`
+	Features map[string]bool `json:"features"`
+}
+
 // DeviceCatalog is the POS catalog plus the version a device sends back with each offline order.
 type DeviceCatalog struct {
 	Role string `json:"device_role"`
@@ -284,6 +292,36 @@ func (s *DeviceService) RevokeDevice(ctx context.Context, actor *AuthenticatedSt
 		return nil, err
 	}
 	return &d, nil
+}
+
+// Profile serves the device role, prefix, and store feature flags without loading the full catalog.
+func (s *DeviceService) Profile(ctx context.Context, credential string) (*DeviceProfile, error) {
+	storeID, deviceID, secret, ok := parseRefreshToken(credential)
+	if !ok {
+		return nil, ErrDeviceInvalid
+	}
+	var out *DeviceProfile
+	err := database.WithTenantTx(ctx, s.db, storeID, func(tx *sqlx.Tx) error {
+		now := s.nowFunc().UTC()
+		device, err := authenticateDeviceTx(ctx, tx, storeID, deviceID, secret, now)
+		if err != nil {
+			return err
+		}
+		features, err := loadFeatureFlagsTx(ctx, tx, storeID)
+		if err != nil {
+			return err
+		}
+		out = &DeviceProfile{
+			Role:     device.Role,
+			Prefix:   device.Prefix,
+			Features: features,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // Catalog serves the POS catalog to a device and stores the pricing snapshot of what it served (W20):

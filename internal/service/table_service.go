@@ -84,13 +84,13 @@ func newQRToken() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-// ListTables returns the table board, optionally one area (tables.section, case-insensitive). Lazy
-// auto-close (QR7) runs first, so statuses are current. The QR token is only shown to staff who may
-// manage QR codes.
-func (s *TableService) ListTables(ctx context.Context, actor *AuthenticatedStaff, section string) ([]domain.TableBoardEntry, error) {
+// ListTables returns the table board, optionally one area (tables.section, case-insensitive) and
+// optionally archived tables. Lazy auto-close (QR7) runs first, so statuses are current.
+func (s *TableService) ListTables(ctx context.Context, actor *AuthenticatedStaff, section string, includeArchived ...bool) ([]domain.TableBoardEntry, error) {
 	if actor == nil {
 		return nil, ErrInvalidSession
 	}
+	showArchived := len(includeArchived) > 0 && includeArchived[0] && actor.Can(rbac.TableManage)
 	var board []domain.TableBoardEntry
 	var settings domain.StoreSettings
 	err := s.tx(ctx, actor, func(tx *sqlx.Tx) error {
@@ -101,7 +101,7 @@ func (s *TableService) ListTables(ctx context.Context, actor *AuthenticatedStaff
 		if err := s.repo.CloseSettledSessions(ctx, tx, actor.Staff.Store.ID, settings.TableIdleCloseMinutes, s.nowFunc().UTC()); err != nil {
 			return err
 		}
-		board, err = s.repo.ListBoard(ctx, tx, actor.Staff.Store.ID)
+		board, err = s.repo.ListBoard(ctx, tx, actor.Staff.Store.ID, showArchived)
 		return err
 	})
 	if err != nil {
@@ -171,6 +171,15 @@ func (s *TableService) UpdateTable(ctx context.Context, actor *AuthenticatedStaf
 		if t, err = s.repo.GetTable(ctx, tx, actor.Staff.Store.ID, id, true); err != nil {
 			return err
 		}
+		if in.IsActive != nil && !*in.IsActive && t.IsActive {
+			open, err := s.repo.GetOpenSessionForUpdate(ctx, tx, t.StoreID, t.ID)
+			if err != nil {
+				return err
+			}
+			if open != nil {
+				return ErrTableSessionOpen
+			}
+		}
 		if err := applyTable(t, in); err != nil {
 			return err
 		}
@@ -211,6 +220,38 @@ func (s *TableService) ArchiveTable(ctx context.Context, actor *AuthenticatedSta
 		}
 		return s.audit(ctx, tx, actor, "TABLE_UPDATE", "Meja diarsipkan", t.ID, map[string]any{"table_number": t.TableNumber, "archived": true})
 	}))
+}
+
+// UnarchiveTable restores an archived table back into active floor rotation, gated by plan quota.
+func (s *TableService) UnarchiveTable(ctx context.Context, actor *AuthenticatedStaff, id uuid.UUID) (*domain.Table, error) {
+	if !actor.Can(rbac.TableManage) {
+		return nil, ErrForbidden
+	}
+	var t *domain.Table
+	err := s.tx(ctx, actor, func(tx *sqlx.Tx) error {
+		var err error
+		if t, err = s.repo.GetTableIncludeArchived(ctx, tx, actor.Staff.Store.ID, id, true); err != nil {
+			return err
+		}
+		if t.ArchivedAt == nil {
+			return nil
+		}
+		if err := ensurePlanQuota(ctx, tx, t.StoreID, PlanResourceTables); err != nil {
+			return err
+		}
+		t.ArchivedAt, t.IsActive = nil, true
+		if err := s.repo.UpdateTable(ctx, tx, t); err != nil {
+			return err
+		}
+		return s.audit(ctx, tx, actor, "TABLE_UNARCHIVE", "Meja dipulihkan dari arsip", t.ID, map[string]any{"table_number": t.TableNumber})
+	})
+	if err == nil && t != nil {
+		if !actor.Can(rbac.TableQRManage) {
+			t.QRToken = ""
+		}
+		s.withQRURL(t)
+	}
+	return t, mapTableError(err)
 }
 
 // RotateQR issues a new token; the printed sticker with the old token stops resolving at once (QR1).
@@ -275,7 +316,11 @@ func (s *TableService) OpenSession(ctx context.Context, actor *AuthenticatedStaf
 			ID: uuid.New(), StoreID: t.StoreID, TableID: t.ID, Status: domain.TableSessionOpen,
 			OpenedAt: s.nowFunc().UTC(), OpenedVia: "staff", OpenedByUserID: &userID,
 		}
-		return s.repo.InsertSession(ctx, tx, session)
+		if err := s.repo.InsertSession(ctx, tx, session); err != nil {
+			return err
+		}
+		meta := map[string]any{"session_id": session.ID, "table_id": t.ID, "table_number": t.TableNumber}
+		return s.recordFloorChange(ctx, tx, actor, "TABLE_SESSION_OPEN", "table.session_opened", "Meja dibuka kasir", session.ID, meta)
 	})
 	return session, mapTableError(err)
 }
@@ -306,7 +351,8 @@ func (s *TableService) CloseSession(ctx context.Context, actor *AuthenticatedSta
 		if err := s.repo.CloseSession(ctx, tx, session); err != nil {
 			return err
 		}
-		return s.audit(ctx, tx, actor, "TABLE_SESSION_CLOSE", "Meja dikosongkan kasir", session.ID, map[string]any{"table_id": session.TableID})
+		meta := map[string]any{"session_id": session.ID, "table_id": session.TableID}
+		return s.recordFloorChange(ctx, tx, actor, "TABLE_SESSION_CLOSE", "table.session_closed", "Meja dikosongkan kasir", session.ID, meta)
 	})
 	return session, mapTableError(err)
 }

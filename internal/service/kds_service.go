@@ -70,12 +70,13 @@ func createKDSTicketsTx(ctx context.Context, tx *sqlx.Tx, orders *postgres.Order
 			return 0, err
 		}
 	}
-	// Print queue (PR 9.4): only newly created tickets print, so a replayed webhook never prints twice.
-	if len(created) > 0 {
-		stations := map[string]bool{}
-		for _, t := range created {
-			stations[t.Station] = true
-		}
+	// Print queue (PR 9.4): only newly created tickets print; when all items are ready-to-serve (0 KDS tickets),
+	// still pass an empty station map so any configured "checker" station printer receives its checker slip.
+	stations := map[string]bool{}
+	for _, t := range created {
+		stations[t.Station] = true
+	}
+	if len(created) > 0 || roundID == nil {
 		if _, err := enqueuePrintJobsTx(ctx, tx, orders, order, printScope{roundID: roundID, stations: stations}, now); err != nil {
 			return 0, err
 		}
@@ -198,6 +199,63 @@ func (s *KDSService) loadLines(ctx context.Context, tx *sqlx.Tx, storeID uuid.UU
 		ORDER BY created_at, id`, storeID, t.OrderID, t.RoundID, t.Station)
 }
 
+func (s *KDSService) loadLinesForTickets(ctx context.Context, tx *sqlx.Tx, storeID uuid.UUID, tickets []KDSTicket) error {
+	for i := range tickets {
+		tickets[i].Lines = []KDSTicketLine{}
+	}
+	if len(tickets) == 0 {
+		return nil
+	}
+	seenOrders := make(map[uuid.UUID]struct{}, len(tickets))
+	orderIDs := make([]uuid.UUID, 0, len(tickets))
+	for _, t := range tickets {
+		if _, ok := seenOrders[t.OrderID]; !ok {
+			seenOrders[t.OrderID] = struct{}{}
+			orderIDs = append(orderIDs, t.OrderID)
+		}
+	}
+	var rows []struct {
+		OrderID     uuid.UUID  `db:"order_id"`
+		RoundID     *uuid.UUID `db:"round_id"`
+		PrepStation string     `db:"snapshot_prep_station"`
+		KDSTicketLine
+	}
+	if err := tx.SelectContext(ctx, &rows, `
+		SELECT order_id, round_id, snapshot_prep_station,
+			snapshot_name, snapshot_variant_name, quantity, selected_options::text AS selected_options, COALESCE(notes, '') AS notes
+		FROM order_items
+		WHERE store_id = $1 AND order_id = ANY($2::uuid[])
+		ORDER BY created_at, id`, storeID, orderIDs); err != nil {
+		return err
+	}
+	type ticketKey struct {
+		orderID uuid.UUID
+		roundID uuid.UUID
+		hasRnd  bool
+		station string
+	}
+	byKey := make(map[ticketKey][]KDSTicketLine, len(tickets))
+	for _, r := range rows {
+		k := ticketKey{orderID: r.OrderID, station: r.PrepStation}
+		if r.RoundID != nil {
+			k.roundID = *r.RoundID
+			k.hasRnd = true
+		}
+		byKey[k] = append(byKey[k], r.KDSTicketLine)
+	}
+	for i := range tickets {
+		k := ticketKey{orderID: tickets[i].OrderID, station: tickets[i].Station}
+		if tickets[i].RoundID != nil {
+			k.roundID = *tickets[i].RoundID
+			k.hasRnd = true
+		}
+		if lines := byKey[k]; len(lines) > 0 {
+			tickets[i].Lines = lines
+		}
+	}
+	return nil
+}
+
 // ListActive returns a station's open tickets (queued, preparing, ready), oldest first.
 func (s *KDSService) ListActive(ctx context.Context, actor *AuthenticatedStaff, station string) ([]KDSTicket, error) {
 	if actor == nil {
@@ -211,17 +269,15 @@ func (s *KDSService) ListActive(ctx context.Context, actor *AuthenticatedStaff, 
 	}
 	out := []KDSTicket{}
 	err := database.WithTenantTx(ctx, s.db, actor.Staff.Store.ID, func(tx *sqlx.Tx) error {
+		if err := requireFeatureFlagTx(ctx, tx, actor.Staff.Store.ID, FeatureKDS, ErrKDSDisabled); err != nil {
+			return err
+		}
 		if err := tx.SelectContext(ctx, &out, kdsTicketSelect+`
 			WHERE k.store_id = $1 AND k.station = $2 AND k.status IN ('queued', 'preparing', 'ready')
 			ORDER BY k.created_at LIMIT 200`, actor.Staff.Store.ID, station); err != nil {
 			return err
 		}
-		for i := range out {
-			if err := s.loadLines(ctx, tx, actor.Staff.Store.ID, &out[i]); err != nil {
-				return err
-			}
-		}
-		return nil
+		return s.loadLinesForTickets(ctx, tx, actor.Staff.Store.ID, out)
 	})
 	return out, err
 }
@@ -246,6 +302,9 @@ func (s *KDSService) Transition(ctx context.Context, actor *AuthenticatedStaff, 
 	storeID := actor.Staff.Store.ID
 	var out *KDSTicket
 	err := database.WithTenantTx(ctx, s.db, storeID, func(tx *sqlx.Tx) error {
+		if err := requireFeatureFlagTx(ctx, tx, storeID, FeatureKDS, ErrKDSDisabled); err != nil {
+			return err
+		}
 		var t KDSTicket
 		err := tx.GetContext(ctx, &t, kdsTicketSelect+` WHERE k.store_id = $1 AND k.id = $2 FOR UPDATE OF k`, storeID, ticketID)
 		if errors.Is(err, sql.ErrNoRows) {

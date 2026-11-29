@@ -59,13 +59,27 @@ jobs:
       - name: Run Go Vet (Static Analysis)
         run: go vet ./...
 
+      - name: Security SAST Scan (Gosec v2.30.0 with Checksum Verification)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v2.30.0 --repo securego/gosec --pattern "gosec_2.30.0_linux_amd64.tar.gz" --pattern "gosec_2.30.0_checksums.txt"
+          sha256sum --ignore-missing --check gosec_2.30.0_checksums.txt
+          sudo tar -xz -C /usr/local/bin -f gosec_2.30.0_linux_amd64.tar.gz gosec
+          rm -f gosec_2.30.0_*
+          gosec -severity high -confidence medium -exclude-generated -exclude-dir=.agents ./...
+
       - name: Vulnerability Check (Govulncheck Pinned v1.9.0)
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
           govulncheck ./...
 
-      - name: Run Tests with Race Detector
-        run: go test -v -race -timeout 5m ./...
+      - name: Run Tests with Race Detector (including Security Negative Suite)
+        run: |
+          set -o pipefail
+          go test -v -race -timeout 5m ./... | tee go-unit.log
+          grep -q -- '--- PASS: TestSecurityNegativeRejectsBeforeService' go-unit.log
+          grep -q -- '--- PASS: TestMidtransWebhookAmountTamperSignatureRejected' go-unit.log
 
       - name: Compile Application & Migration CLI (Go Build)
         run: |

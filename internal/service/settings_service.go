@@ -77,9 +77,35 @@ func (s *SettingsService) Get(ctx context.Context, actor *AuthenticatedStaff) (d
 	return out, err
 }
 
-// Update merges the patch, validates it, saves it, and audits old → new values.
+func touchesOwnerOnlySettings(patch StoreSettingsPatch) bool {
+	return patch.VoidRefundOwnerThreshold != nil ||
+		patch.CashierMaxDiscountBPS != nil ||
+		patch.CashVarianceTolerance != nil ||
+		patch.CashierHandlesBar != nil ||
+		patch.StaticQRISFallbackMode != nil ||
+		patch.RefundWindowCashierDays != nil ||
+		patch.RefundWindowOwnerDays != nil ||
+		patch.CashRoundingStep != nil ||
+		patch.OutletDailyExpenseLimit != nil ||
+		patch.DefaultOpeningFloat != nil ||
+		patch.CashierSeesExpectedCash != nil ||
+		patch.GatewayPartialRefunds != nil ||
+		patch.OfflineMaxHours != nil ||
+		patch.OfflineMaxOrders != nil ||
+		patch.StockApprovalLimit != nil ||
+		patch.EnabledPaymentMethods != nil
+}
+
+// Update merges the patch, validates it, saves it, and audits old -> new values.
 func (s *SettingsService) Update(ctx context.Context, actor *AuthenticatedStaff, patch StoreSettingsPatch) (domain.StoreSettings, error) {
-	if !actor.Can(rbac.StoreSettingsManage) {
+	if actor == nil {
+		return domain.StoreSettings{}, ErrInvalidSession
+	}
+	if touchesOwnerOnlySettings(patch) {
+		if !actor.Can(rbac.StoreSettingsManage) {
+			return domain.StoreSettings{}, ErrForbidden
+		}
+	} else if !actor.Can(rbac.StoreOpsManage) && !actor.Can(rbac.StoreSettingsManage) {
 		return domain.StoreSettings{}, ErrForbidden
 	}
 	storeID := actor.Staff.Store.ID

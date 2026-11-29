@@ -205,6 +205,14 @@ func registerRoutes(router *gin.Engine, h *handlerSet) {
 	v1.HEAD("/payments/midtrans/webhook", webhookProbe)
 	v1.GET("/payments/midtrans/webhook/:store_slug", webhookProbe)
 	v1.HEAD("/payments/midtrans/webhook/:store_slug", webhookProbe)
+	if h.governance != nil {
+		v1.POST("/integrations/klikit/webhook/:store_slug", h.governance.HandleKlikitWebhook)
+		klikitProbe := func(c *gin.Context) {
+			c.JSON(http.StatusOK, gin.H{"status": "ok", "service": "klikit_webhook", "time": time.Now().UTC()})
+		}
+		v1.GET("/integrations/klikit/webhook/:store_slug", klikitProbe)
+		v1.HEAD("/integrations/klikit/webhook/:store_slug", klikitProbe)
+	}
 
 	if h.auth != nil {
 		registerStaffAuthRoutes(v1, h)
@@ -267,7 +275,7 @@ func registerStaffAuthRoutes(v1 *gin.RouterGroup, h *handlerSet) {
 func registerStoreAndPOSRoutes(v1 *gin.RouterGroup, h *handlerSet) {
 	store := v1.Group("/store")
 	store.GET("/settings", h.auth.RequireStaff(), h.pos.GetSettings)
-	store.PATCH("/settings", h.auth.RequirePermission(rbac.StoreSettingsManage), h.pos.UpdateSettings)
+	store.PATCH("/settings", h.auth.RequireStaff(), h.pos.UpdateSettings)
 	store.GET("/features", h.auth.RequireStaff(), h.feature.ListFeatures)
 	store.PUT("/features/:key", h.auth.RequirePermission(rbac.StoreSettingsManage), h.feature.SetFeature)
 	store.GET("/service-request-templates", h.auth.RequireStaff(), h.svcRequest.ListTemplates)
@@ -321,6 +329,7 @@ func registerStoreAndPOSRoutes(v1 *gin.RouterGroup, h *handlerSet) {
 	approvals.POST("/:id/approve", h.approval.Approve)
 	approvals.POST("/:id/reject", h.approval.Reject)
 	pos.POST("/orders/:id/discount", h.auth.RequirePermission(rbac.OrderDiscountApply), h.pos.ApplyDiscount)
+	pos.POST("/orders/:id/serve", h.auth.RequirePermission(rbac.OrderPOSCreate), h.pos.ServeOrder)
 	pos.POST("/orders/:id/reprint", h.auth.RequirePermission(rbac.OrderPOSCreate), h.print.Reprint)
 	pos.POST("/orders/:id/receipt/send", h.auth.RequirePermission(rbac.OrderPOSCreate), h.receiptOut.SendByStaff)
 	pos.POST("/orders/:id/void", h.auth.RequirePermission(rbac.OrderVoid), h.pos.VoidOrder)
@@ -344,8 +353,8 @@ func registerStoreAndPOSRoutes(v1 *gin.RouterGroup, h *handlerSet) {
 	displays.GET("", h.display.ListTokens)
 	displays.POST("", h.display.CreateToken)
 	displays.POST("/:id/revoke", h.display.RevokeToken)
-	// Print queue (v0.9 PR 9.4, W8): owner configures printers; agents use "Authorization: Printer <token>".
-	printers := v1.Group("/store/printers", h.auth.RequirePermission(rbac.StoreSettingsManage))
+	// Print queue (v0.9 PR 9.4, W8): owner or manager configures printers; agents use "Authorization: Printer <token>".
+	printers := v1.Group("/store/printers", h.auth.RequirePermission(rbac.StoreOpsManage))
 	printers.GET("", h.print.ListPrinters)
 	printers.POST("", h.print.CreatePrinter)
 	printers.PATCH("/:id", h.print.UpdatePrinter)
@@ -364,6 +373,7 @@ func registerStoreAndPOSRoutes(v1 *gin.RouterGroup, h *handlerSet) {
 	// the tablet exchanges it once for a device credential.
 	v1.POST("/pos/devices/pairing-token", h.auth.RequirePermission(rbac.DeviceManage), h.device.IssuePairingToken)
 	v1.POST("/pos/devices/pair", handler.LimitBody(4<<10), h.device.PairDevice)
+	v1.GET("/device/profile", h.device.Profile)
 	v1.GET("/device/catalog", h.device.Catalog)
 	// Offline order sync (v0.10 PR 10.2): one result per order; rejected orders wait in the owner review queue.
 	v1.POST("/device/offline-orders/sync", handler.LimitBody(512<<10), h.offline.Sync)
@@ -405,6 +415,7 @@ func registerTableAndGuestRoutes(v1 *gin.RouterGroup, h *handlerSet) {
 	pos.POST("/tables", h.auth.RequirePermission(rbac.TableManage), h.table.CreateTable)
 	pos.PATCH("/tables/:id", h.auth.RequirePermission(rbac.TableManage), h.table.UpdateTable)
 	pos.POST("/tables/:id/archive", h.auth.RequirePermission(rbac.TableManage), h.table.ArchiveTable)
+	pos.POST("/tables/:id/unarchive", h.auth.RequirePermission(rbac.TableManage), h.table.UnarchiveTable)
 	pos.POST("/tables/:id/rotate-qr", h.auth.RequirePermission(rbac.TableQRManage), h.table.RotateQR)
 	pos.POST("/tables/:id/sessions", h.auth.RequirePermission(rbac.TabManage), h.table.OpenSession)
 	pos.POST("/table-sessions/:id/close", h.auth.RequirePermission(rbac.TabManage), h.table.CloseSession)
@@ -541,6 +552,8 @@ func registerGovernanceRoutes(v1 *gin.RouterGroup, h *handlerSet) {
 	storeGov.PUT("/kyb", h.governance.UpsertStoreKYB)
 	storeGov.GET("/payment-credentials", h.governance.GetStorePaymentCredentials)
 	storeGov.PUT("/payment-credentials", h.governance.UpsertStorePaymentCredentials)
+	storeGov.GET("/integrations/klikit", h.governance.GetStoreKlikitConfig)
+	storeGov.PUT("/integrations/klikit", h.governance.UpsertStoreKlikitConfig)
 	storeGov.GET("/cms", h.governance.GetStoreCMS)
 	storeGov.PUT("/cms", h.governance.UpsertStoreCMS)
 	storeGov.GET("/notifications", h.governance.GetStoreNotifications)
