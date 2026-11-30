@@ -108,7 +108,7 @@ func (r *TableRepository) CloseSettledSessions(ctx context.Context, tx *sqlx.Tx,
 			WHERE store_id = $1 AND unlinked_at IS NULL AND primary_session_id IN (SELECT id FROM closed)
 			RETURNING table_id
 		)
-		UPDATE service_requests SET status = 'cancelled', resolved_at = $3, updated_at = $3
+		UPDATE service_requests SET status = 'cancelled', done_at = $3
 		WHERE store_id = $1 AND status IN ('open', 'acknowledged')
 		  AND (table_id IN (SELECT table_id FROM closed) OR table_id IN (SELECT table_id FROM unlinked))
 	`, storeID, idleMinutes, now)
@@ -239,7 +239,7 @@ func (r *TableRepository) CloseSession(ctx context.Context, tx *sqlx.Tx, s *doma
 			WHERE store_id = $1 AND primary_session_id = $2 AND unlinked_at IS NULL
 			RETURNING table_id
 		)
-		UPDATE service_requests SET status = 'cancelled', resolved_at = $3, resolved_by_user_id = $4, updated_at = $3
+		UPDATE service_requests SET status = 'cancelled', done_at = $3, done_by = $4
 		WHERE store_id = $1 AND status IN ('open', 'acknowledged')
 		  AND (table_id IN (SELECT table_id FROM closed) OR table_id IN (SELECT table_id FROM unlinked))
 	`, s.StoreID, s.ID, s.ClosedAt, s.ClosedByUserID, s.CloseReason)
@@ -303,7 +303,7 @@ func (r *TableRepository) MoveSession(ctx context.Context, tx *sqlx.Tx, storeID,
 	}
 	// Active waiter calls on the moved table follow the guests to the target table if no duplicate live template exists there.
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE service_requests sr SET table_id = $3, updated_at = NOW()
+		UPDATE service_requests sr SET table_id = $3
 		WHERE sr.store_id = $1 AND sr.table_id = $2 AND sr.status IN ('open', 'acknowledged')
 		  AND NOT EXISTS (
 			SELECT 1 FROM service_requests dup
