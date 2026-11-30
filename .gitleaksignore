@@ -7,3 +7,4 @@ b72e71ed59e93be68dd08ad75062a89867b4c1ce:.agents/skills/integrate-midtrans-payme
 b72e71ed59e93be68dd08ad75062a89867b4c1ce:.agents/skills/integrate-midtrans-payments/assets/fixtures/recurring-notification-card.json:generic-api-key:9
 86459f648b1045d4a97cb1896df5e78ade3b3f7f:internal/config/config_test.go:generic-api-key:285
 1da5dcacaa65073bfa4b5e258bf2a30a89f2bbf8:cmd/wa-bridge/server_test.go:generic-api-key:26
+0402a5b65da8461261eaab1d91b2db3a0ee123f0:internal/handler/security_negative_test.go:jwt:45
