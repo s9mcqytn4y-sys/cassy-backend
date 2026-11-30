@@ -59,7 +59,18 @@ func (r *TableRepository) InsertTable(ctx context.Context, tx *sqlx.Tx, t *domai
 }
 
 func (r *TableRepository) GetTable(ctx context.Context, tx *sqlx.Tx, storeID, id uuid.UUID, forUpdate bool) (*domain.Table, error) {
-	query := `SELECT ` + tableColumns + ` FROM tables WHERE store_id = $1 AND id = $2 AND archived_at IS NULL`
+	return r.getTable(ctx, tx, storeID, id, false, forUpdate)
+}
+
+func (r *TableRepository) GetTableIncludeArchived(ctx context.Context, tx *sqlx.Tx, storeID, id uuid.UUID, forUpdate bool) (*domain.Table, error) {
+	return r.getTable(ctx, tx, storeID, id, true, forUpdate)
+}
+
+func (r *TableRepository) getTable(ctx context.Context, tx *sqlx.Tx, storeID, id uuid.UUID, includeArchived, forUpdate bool) (*domain.Table, error) {
+	query := `SELECT ` + tableColumns + ` FROM tables WHERE store_id = $1 AND id = $2`
+	if !includeArchived {
+		query += ` AND archived_at IS NULL`
+	}
 	if forUpdate {
 		query += ` FOR UPDATE`
 	}
@@ -91,10 +102,15 @@ func (r *TableRepository) CloseSettledSessions(ctx context.Context, tx *sqlx.Tx,
 			UPDATE table_sessions SET status = 'closed', closed_at = $3, close_reason = 'auto'
 			WHERE store_id = $1 AND status = 'open' AND settled_at IS NOT NULL
 			  AND settled_at + make_interval(mins => $2) <= $3
-			RETURNING id
+			RETURNING id, table_id
+		), unlinked AS (
+			UPDATE table_session_links SET unlinked_at = $3
+			WHERE store_id = $1 AND unlinked_at IS NULL AND primary_session_id IN (SELECT id FROM closed)
+			RETURNING table_id
 		)
-		UPDATE table_session_links SET unlinked_at = $3
-		WHERE store_id = $1 AND unlinked_at IS NULL AND primary_session_id IN (SELECT id FROM closed)
+		UPDATE service_requests SET status = 'cancelled', done_at = $3
+		WHERE store_id = $1 AND status IN ('open', 'acknowledged')
+		  AND (table_id IN (SELECT table_id FROM closed) OR table_id IN (SELECT table_id FROM unlinked))
 	`, storeID, idleMinutes, now)
 	if err != nil {
 		return fmt.Errorf("failed to auto-close table sessions: %w", err)
@@ -102,8 +118,13 @@ func (r *TableRepository) CloseSettledSessions(ctx context.Context, tx *sqlx.Tx,
 	return nil
 }
 
-// ListBoard returns active and inactive (not archived) tables with their derived status.
-func (r *TableRepository) ListBoard(ctx context.Context, tx *sqlx.Tx, storeID uuid.UUID) ([]domain.TableBoardEntry, error) {
+// ListBoard returns active and inactive tables (and optionally archived tables) with their derived status.
+func (r *TableRepository) ListBoard(ctx context.Context, tx *sqlx.Tx, storeID uuid.UUID, includeArchived ...bool) ([]domain.TableBoardEntry, error) {
+	showArchived := len(includeArchived) > 0 && includeArchived[0]
+	archiveClause := ` AND t.archived_at IS NULL`
+	if showArchived {
+		archiveClause = ``
+	}
 	var rows []struct {
 		domain.Table
 		SessionID      *uuid.UUID `db:"session_id"`
@@ -132,9 +153,9 @@ func (r *TableRepository) ListBoard(ctx context.Context, tx *sqlx.Tx, storeID uu
 		LEFT JOIN table_sessions s ON s.store_id = t.store_id AND s.status = 'open'
 			AND (s.table_id = t.id OR s.id = l.primary_session_id)
 		LEFT JOIN orders o ON o.store_id = t.store_id AND o.table_session_id = s.id AND `+unpaidOrderFilter+`
-		WHERE t.store_id = $1 AND t.archived_at IS NULL
+		WHERE t.store_id = $1`+archiveClause+`
 		GROUP BY t.id, s.id
-		ORDER BY lower(t.section), lower(t.table_number)
+		ORDER BY (t.archived_at IS NOT NULL), lower(t.section), lower(t.table_number)
 	`, storeID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list tables: %w", err)
@@ -206,15 +227,21 @@ func (r *TableRepository) InsertSession(ctx context.Context, tx *sqlx.Tx, s *dom
 	return nil
 }
 
-// CloseSession closes the session and frees the tables merged into it.
+// CloseSession closes the session, frees the tables merged into it, and cancels open service requests.
 func (r *TableRepository) CloseSession(ctx context.Context, tx *sqlx.Tx, s *domain.TableSession) error {
 	_, err := tx.ExecContext(ctx, `
 		WITH closed AS (
 			UPDATE table_sessions SET status = 'closed', closed_at = $3, closed_by_user_id = $4, close_reason = $5
 			WHERE store_id = $1 AND id = $2
+			RETURNING table_id
+		), unlinked AS (
+			UPDATE table_session_links SET unlinked_at = $3, unlinked_by_user_id = $4
+			WHERE store_id = $1 AND primary_session_id = $2 AND unlinked_at IS NULL
+			RETURNING table_id
 		)
-		UPDATE table_session_links SET unlinked_at = $3, unlinked_by_user_id = $4
-		WHERE store_id = $1 AND primary_session_id = $2 AND unlinked_at IS NULL
+		UPDATE service_requests SET status = 'cancelled', done_at = $3, done_by = $4
+		WHERE store_id = $1 AND status IN ('open', 'acknowledged')
+		  AND (table_id IN (SELECT table_id FROM closed) OR table_id IN (SELECT table_id FROM unlinked))
 	`, s.StoreID, s.ID, s.ClosedAt, s.ClosedByUserID, s.CloseReason)
 	if err != nil {
 		return fmt.Errorf("failed to close table session: %w", err)
@@ -273,6 +300,17 @@ func (r *TableRepository) MoveSession(ctx context.Context, tx *sqlx.Tx, storeID,
 		WHERE store_id = $1 AND table_session_id = $2 AND COALESCE(table_id, $3) = $3`,
 		storeID, sessionID, from.ID, to.ID); err != nil {
 		return fmt.Errorf("failed to move table guests: %w", err)
+	}
+	// Active waiter calls on the moved table follow the guests to the target table if no duplicate live template exists there.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE service_requests sr SET table_id = $3
+		WHERE sr.store_id = $1 AND sr.table_id = $2 AND sr.status IN ('open', 'acknowledged')
+		  AND NOT EXISTS (
+			SELECT 1 FROM service_requests dup
+			WHERE dup.store_id = sr.store_id AND dup.table_id = $3 AND dup.template_id = sr.template_id
+			  AND dup.status IN ('open', 'acknowledged')
+		  )`, storeID, from.ID, to.ID); err != nil {
+		return fmt.Errorf("failed to move table service requests: %w", err)
 	}
 	return nil
 }

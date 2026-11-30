@@ -49,6 +49,16 @@ func writeServiceError(c *gin.Context, err error) {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"code": "VALIDATION_FAILED", "error": "Periksa kembali isian yang ditandai.", "fields": validation.Fields})
 	case errors.As(err, &conflict):
 		c.JSON(http.StatusConflict, gin.H{"code": "CONFLICT", "error": conflict.Message, "field": conflict.Field})
+	case errors.Is(err, service.ErrKDSDisabled):
+		authError(c, http.StatusForbidden, "KDS_DISABLED", "Fitur layar dapur (KDS) sedang dinonaktifkan di gerai ini.")
+	case errors.Is(err, service.ErrQueueDisplayDisabled):
+		authError(c, http.StatusForbidden, "QUEUE_DISPLAY_DISABLED", "Fitur layar antrean TV sedang dinonaktifkan di gerai ini.")
+	case errors.Is(err, service.ErrOpenBillDisabled):
+		authError(c, http.StatusForbidden, "OPEN_BILL_DISABLED", "Fitur tagihan terbuka (open bill) sedang dinonaktifkan di gerai ini.")
+	case errors.Is(err, service.ErrStockDisabled):
+		authError(c, http.StatusForbidden, "STOCK_DISABLED", "Fitur manajemen stok sedang dinonaktifkan di gerai ini.")
+	case errors.Is(err, service.ErrWhatsAppDisabled):
+		authError(c, http.StatusForbidden, "WHATSAPP_DISABLED", "Pengiriman WhatsApp dinonaktifkan di gerai ini.")
 	case errors.Is(err, service.ErrCatalogNotFound):
 		authError(c, http.StatusNotFound, "NOT_FOUND", "Data tidak ditemukan.")
 	case errors.Is(err, service.ErrForbidden):
@@ -63,12 +73,13 @@ func writeServiceError(c *gin.Context, err error) {
 
 // planResourceLabels names each quota resource in owner-facing copy.
 var planResourceLabels = map[service.PlanResource]string{
-	service.PlanResourceProducts:    "menu aktif",
-	service.PlanResourceStaff:       "staf aktif",
-	service.PlanResourceDevices:     "perangkat POS aktif",
-	service.PlanResourceTables:      "meja aktif",
-	service.PlanResourcePrinters:    "printer aktif",
-	service.PlanResourceKDSStations: "stasiun KDS aktif",
+	service.PlanResourceProducts:      "menu aktif",
+	service.PlanResourceStaff:         "staf aktif",
+	service.PlanResourceDevices:       "perangkat POS aktif",
+	service.PlanResourceTables:        "meja aktif",
+	service.PlanResourcePrinters:      "printer aktif",
+	service.PlanResourceKDSStations:   "stasiun KDS aktif",
+	service.PlanResourceDisplayTokens: "layar antrean TV aktif",
 }
 
 // writePlanLimit answers 402 so clients can show an upgrade prompt instead of a generic error.

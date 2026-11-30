@@ -2476,6 +2476,33 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/pos/tables/{id}/unarchive:
+    post:
+      tags: [Tables]
+      operationId: unarchiveTable
+      summary: Restore an archived table to active floor rotation (table.manage, plan quota gated)
+      x-implementation-status: implemented
+      security:
+        - BearerStaffJWT: []
+      parameters:
+        - $ref: "#/components/parameters/ResourceID"
+      responses:
+        "200":
+          description: Restored table
+          content:
+            application/json:
+              schema:
+                type: object
+        "402":
+          description: PLAN_LIMIT_REACHED
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
   /api/v1/pos/tables/{id}/rotate-qr:
     post:
       tags: [Tables]
@@ -4444,6 +4471,38 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ValidationErrorResponse"
+  /api/v1/pos/orders/{id}/serve:
+    post:
+      tags: [POS Operational]
+      operationId: serveOrder
+      summary: Mark a paid ready-to-serve or non-KDS order as served from POS counter (order.pos.create)
+      x-implementation-status: implemented
+      security:
+        - BearerStaffJWT: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Served order
+          content:
+            application/json:
+              schema:
+                type: object
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: ORDER_NOT_SERVABLE
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /api/v1/pos/orders/{id}/void:
     post:
       tags: [POS Operational]

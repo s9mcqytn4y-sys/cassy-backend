@@ -345,12 +345,13 @@ func (s *AuthService) issueTokens(ctx context.Context, tx *sqlx.Tx, user *domain
 		return nil, err
 	}
 	return &SessionTokens{
-		AccessToken:      access,
-		AccessExpiresAt:  accessExp,
-		RefreshToken:     formatRefreshToken(session.StoreID, session.ID, secret),
-		RefreshExpiresAt: session.ExpiresAt,
-		SessionID:        session.ID,
-		Staff:            staff,
+		AccessToken:       access,
+		AccessExpiresAt:   accessExp,
+		RefreshToken:      formatRefreshToken(session.StoreID, session.ID, secret),
+		RefreshExpiresAt:  session.ExpiresAt,
+		SessionID:         session.ID,
+		Staff:             staff,
+		PINChangeRequired: user.MustChangePIN,
 	}, nil
 }
 

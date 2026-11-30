@@ -38,19 +38,21 @@ type VoidTabItemResult struct {
 }
 
 type tabItemRow struct {
-	ID          uuid.UUID  `db:"id"`
-	Quantity    int        `db:"quantity"`
-	Price       int64      `db:"snapshot_price"`
-	Name        string     `db:"snapshot_name"`
-	RoundID     *uuid.UUID `db:"round_id"`
-	PrepStation string     `db:"snapshot_prep_station"`
+	ID            uuid.UUID  `db:"id"`
+	Quantity      int        `db:"quantity"`
+	Price         int64      `db:"snapshot_price"`
+	PromoDiscount int64      `db:"promo_discount_amount"`
+	Name          string     `db:"snapshot_name"`
+	RoundID       *uuid.UUID `db:"round_id"`
+	PrepStation   string     `db:"snapshot_prep_station"`
 }
 
 // voidTabItemAmount is what the voided units are worth before tax and service; O1 and the
 // void_item approval are both judged on it.
 func voidTabItemAmount(ctx context.Context, tx *sqlx.Tx, storeID, itemID uuid.UUID, qty int) (tabItemRow, int64, error) {
 	var item tabItemRow
-	err := tx.GetContext(ctx, &item, `SELECT oi.id, oi.quantity, oi.snapshot_price, oi.snapshot_name, oi.round_id, oi.snapshot_prep_station
+	err := tx.GetContext(ctx, &item, `SELECT oi.id, oi.quantity, oi.snapshot_price, COALESCE(oi.promo_discount_amount, 0) AS promo_discount_amount,
+		oi.snapshot_name, oi.round_id, oi.snapshot_prep_station
 		FROM order_items oi JOIN orders o ON o.store_id = oi.store_id AND o.id = oi.order_id
 		WHERE oi.store_id = $1 AND oi.id = $2 AND o.billing_mode = $3 AND o.status = $4`,
 		storeID, itemID, domain.BillingModeOpenTab, domain.OrderStatusOpen)
@@ -60,7 +62,14 @@ func voidTabItemAmount(ctx context.Context, tx *sqlx.Tx, storeID, itemID uuid.UU
 	if err != nil {
 		return item, 0, fmt.Errorf("failed to load tab item: %w", err)
 	}
-	return item, item.Price * int64(qty), nil
+	if item.Quantity <= 0 {
+		return item, item.Price * int64(qty), nil
+	}
+	netLine := (item.Price * int64(item.Quantity)) - item.PromoDiscount
+	if netLine < 0 {
+		netLine = 0
+	}
+	return item, (netLine * int64(qty)) / int64(item.Quantity), nil
 }
 
 // VoidTabItem shrinks or removes one line of an open tab, returns its stock when the kitchen has not
@@ -146,17 +155,55 @@ func (s *OperationalService) VoidTabItem(ctx context.Context, actor *Authenticat
 			if _, err := tx.ExecContext(ctx, `DELETE FROM order_items WHERE store_id = $1 AND id = $2`, storeID, item.ID); err != nil {
 				return fmt.Errorf("failed to remove tab item: %w", err)
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE kds_tickets k SET status = 'cancelled', cancelled_at = $5, updated_at = $5
+			var cancelledTicketIDs []uuid.UUID
+			if err := tx.SelectContext(ctx, &cancelledTicketIDs, `UPDATE kds_tickets k SET status = 'cancelled', cancelled_at = $5, updated_at = $5
 				WHERE k.store_id = $1 AND k.order_id = $2 AND k.round_id IS NOT DISTINCT FROM $3::uuid AND k.station = $4::text
 				  AND k.status IN ('queued', 'preparing', 'ready')
 				  AND NOT EXISTS (SELECT 1 FROM order_items oi WHERE oi.store_id = k.store_id AND oi.order_id = k.order_id
-				      AND oi.round_id IS NOT DISTINCT FROM k.round_id AND oi.snapshot_prep_station = k.station)`,
+				      AND oi.round_id IS NOT DISTINCT FROM k.round_id AND oi.snapshot_prep_station = k.station)
+				RETURNING k.id`,
 				storeID, order.ID, item.RoundID, item.PrepStation, now); err != nil {
 				return fmt.Errorf("failed to cancel empty kds ticket: %w", err)
 			}
-		} else if _, err := tx.ExecContext(ctx, `UPDATE order_items SET quantity = $3::int, subtotal_amount = snapshot_price * $3::int
-			WHERE store_id = $1 AND id = $2`, storeID, item.ID, remaining); err != nil {
-			return fmt.Errorf("failed to shrink tab item: %w", err)
+			if len(cancelledTicketIDs) > 0 {
+				if item.RoundID != nil {
+					var statuses []string
+					if err := tx.SelectContext(ctx, &statuses, `SELECT status FROM kds_tickets WHERE store_id = $1 AND order_id = $2 AND round_id = $3`,
+						storeID, order.ID, *item.RoundID); err != nil {
+						return err
+					}
+					roundStatus := deriveKDSStatus(statuses)
+					if roundStatus == "" {
+						roundStatus = KDSCancelled
+					}
+					if _, err := tx.ExecContext(ctx, `UPDATE order_rounds SET status = $3, updated_at = $4 WHERE store_id = $1 AND id = $2`,
+						storeID, *item.RoundID, roundStatus, now); err != nil {
+						return err
+					}
+				}
+				for _, tkID := range cancelledTicketIDs {
+					tkPayload, _ := json.Marshal(map[string]any{
+						"ticket_id": tkID, "order_id": order.ID, "round_id": item.RoundID,
+						"station": item.PrepStation, "status": KDSCancelled,
+					})
+					if err := s.orderRepo.InsertOutboxEvent(ctx, tx, &domain.OutboxEvent{
+						ID: uuid.New(), StoreID: storeID, EventType: "kds.ticket_updated", AggregateType: "order",
+						AggregateID: order.ID.String(), Payload: string(tkPayload), CreatedAt: now,
+					}); err != nil {
+						return err
+					}
+				}
+			}
+		} else {
+			newPromo := (item.PromoDiscount * int64(remaining)) / int64(item.Quantity)
+			newSubtotal := (item.Price * int64(remaining)) - newPromo
+			if newSubtotal < 0 {
+				newSubtotal = 0
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE order_items SET quantity = $3::int, promo_discount_amount = $4::bigint, subtotal_amount = $5::bigint
+				WHERE store_id = $1 AND id = $2`, storeID, item.ID, remaining, newPromo, newSubtotal); err != nil {
+				return fmt.Errorf("failed to shrink tab item: %w", err)
+			}
 		}
 
 		store, err := s.orderRepo.GetStoreForOrder(ctx, tx, storeID)

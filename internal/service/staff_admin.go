@@ -169,7 +169,8 @@ var purgeRules = []struct{ table, query string }{
 	{"ws_tickets", `DELETE FROM ws_tickets WHERE ctid IN (SELECT ctid FROM ws_tickets WHERE expires_at < $1::timestamptz - interval '1 day' LIMIT 5000)`},
 	{"guest_sessions", `DELETE FROM guest_sessions WHERE ctid IN (SELECT g.ctid FROM guest_sessions g WHERE g.expires_at < $1::timestamptz - interval '30 days'
 		AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.store_id = g.store_id AND o.guest_session_id = g.id)
-		AND NOT EXISTS (SELECT 1 FROM ws_tickets w WHERE w.store_id = g.store_id AND w.guest_session_id = g.id) LIMIT 5000)`},
+		AND NOT EXISTS (SELECT 1 FROM ws_tickets w WHERE w.store_id = g.store_id AND w.guest_session_id = g.id)
+		AND NOT EXISTS (SELECT 1 FROM service_requests sr WHERE sr.store_id = g.store_id AND sr.guest_session_id = g.id) LIMIT 5000)`},
 	{"receipt_tokens", `DELETE FROM receipt_tokens WHERE ctid IN (SELECT ctid FROM receipt_tokens WHERE expires_at < $1::timestamptz - interval '30 days' LIMIT 5000)`},
 	{"account_tokens", `DELETE FROM account_tokens WHERE ctid IN (SELECT ctid FROM account_tokens WHERE expires_at < $1::timestamptz - interval '30 days' LIMIT 5000)`},
 	{"auth_sessions", `DELETE FROM auth_sessions WHERE ctid IN (SELECT ctid FROM auth_sessions WHERE expires_at < $1::timestamptz - interval '30 days' LIMIT 5000)`},

@@ -21,6 +21,8 @@ func writeReceiptDeliveryError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, service.ErrWhatsAppUnavailable):
 		authError(c, http.StatusServiceUnavailable, "WHATSAPP_UNAVAILABLE", "Pengiriman WhatsApp belum diaktifkan. Kirim lewat email.")
+	case errors.Is(err, service.ErrWhatsAppDisabled):
+		authError(c, http.StatusForbidden, "WHATSAPP_DISABLED", "Pengiriman WhatsApp dinonaktifkan di gerai ini. Kirim lewat email.")
 	case errors.Is(err, service.ErrSMSUnavailable):
 		authError(c, http.StatusServiceUnavailable, "SMS_UNAVAILABLE", "Pengiriman SMS belum diaktifkan. Kirim lewat email.")
 	case errors.Is(err, service.ErrGuestEmailReceiptDisabled):

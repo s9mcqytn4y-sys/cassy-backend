@@ -26,6 +26,8 @@ const (
 	PlanResourcePrinters PlanResource = "printers"
 	// PlanResourceKDSStations counts devices with role kds; checked on top of PlanResourceDevices.
 	PlanResourceKDSStations PlanResource = "kds_stations"
+	// PlanResourceDisplayTokens counts non-revoked TV queue display tokens.
+	PlanResourceDisplayTokens PlanResource = "display_tokens"
 )
 
 // PlanLimitError reports that the store's plan does not allow one more resource of this kind.
@@ -48,12 +50,13 @@ type planQuota struct {
 }
 
 var planQuotas = map[PlanResource]planQuota{
-	PlanResourceProducts:    {"max_products", `SELECT COUNT(*) FROM products WHERE store_id = $1 AND archived_at IS NULL`},
-	PlanResourceStaff:       {"max_staff", `SELECT COUNT(*) FROM users WHERE store_id = $1 AND is_active`},
-	PlanResourceDevices:     {"max_devices", `SELECT COUNT(*) FROM devices WHERE store_id = $1 AND revoked_at IS NULL`},
-	PlanResourceTables:      {"max_tables", `SELECT COUNT(*) FROM tables WHERE store_id = $1 AND archived_at IS NULL`},
-	PlanResourcePrinters:    {"max_printers", `SELECT COUNT(*) FROM printers WHERE store_id = $1 AND is_active`},
-	PlanResourceKDSStations: {"max_kds_stations", `SELECT COUNT(*) FROM devices WHERE store_id = $1 AND revoked_at IS NULL AND role = 'kds'`},
+	PlanResourceProducts:      {"max_products", `SELECT COUNT(*) FROM products WHERE store_id = $1 AND archived_at IS NULL`},
+	PlanResourceStaff:         {"max_staff", `SELECT COUNT(*) FROM users WHERE store_id = $1 AND is_active`},
+	PlanResourceDevices:       {"max_devices", `SELECT COUNT(*) FROM devices WHERE store_id = $1 AND revoked_at IS NULL`},
+	PlanResourceTables:        {"max_tables", `SELECT COUNT(*) FROM tables WHERE store_id = $1 AND archived_at IS NULL`},
+	PlanResourcePrinters:      {"max_printers", `SELECT COUNT(*) FROM printers WHERE store_id = $1 AND is_active`},
+	PlanResourceKDSStations:   {"max_kds_stations", `SELECT COUNT(*) FROM devices WHERE store_id = $1 AND revoked_at IS NULL AND role = 'kds'`},
+	PlanResourceDisplayTokens: {"max_display_tokens", `SELECT COUNT(*) FROM display_tokens WHERE store_id = $1 AND revoked_at IS NULL`},
 }
 
 // errPlanNotResolved means the store has no registry row; creation fails closed (503).

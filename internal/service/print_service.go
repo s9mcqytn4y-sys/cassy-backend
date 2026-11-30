@@ -231,9 +231,19 @@ func normalizeBluetoothMac(raw string) (string, bool) {
 	return strings.Join(out, ":"), true
 }
 
+func requirePrinterManage(actor *AuthenticatedStaff) error {
+	if actor == nil {
+		return ErrInvalidSession
+	}
+	if !actor.Can(rbac.StoreOpsManage) && !actor.Can(rbac.StoreSettingsManage) {
+		return ErrForbidden
+	}
+	return nil
+}
+
 // CreatePrinter registers a printer and returns its agent token once.
 func (s *PrintService) CreatePrinter(ctx context.Context, actor *AuthenticatedStaff, in PrinterInput) (*Printer, error) {
-	if err := requireStoreSettings(actor); err != nil {
+	if err := requirePrinterManage(actor); err != nil {
 		return nil, err
 	}
 	if in.Station == nil {
@@ -269,7 +279,7 @@ func (s *PrintService) CreatePrinter(ctx context.Context, actor *AuthenticatedSt
 }
 
 func (s *PrintService) ListPrinters(ctx context.Context, actor *AuthenticatedStaff) ([]Printer, error) {
-	if err := requireStoreSettings(actor); err != nil {
+	if err := requirePrinterManage(actor); err != nil {
 		return nil, err
 	}
 	out := []Printer{}
@@ -295,7 +305,7 @@ func (s *PrintService) ListPosPrinters(ctx context.Context, actor *Authenticated
 }
 
 func (s *PrintService) UpdatePrinter(ctx context.Context, actor *AuthenticatedStaff, id uuid.UUID, in PrinterInput) (*Printer, error) {
-	if err := requireStoreSettings(actor); err != nil {
+	if err := requirePrinterManage(actor); err != nil {
 		return nil, err
 	}
 	var p Printer
@@ -328,7 +338,7 @@ func (s *PrintService) UpdatePrinter(ctx context.Context, actor *AuthenticatedSt
 
 // RotateToken replaces the agent token (agent reinstalled or token lost); the old one stops at once.
 func (s *PrintService) RotateToken(ctx context.Context, actor *AuthenticatedStaff, id uuid.UUID) (*Printer, error) {
-	if err := requireStoreSettings(actor); err != nil {
+	if err := requirePrinterManage(actor); err != nil {
 		return nil, err
 	}
 	secret, hash, err := newRefreshSecret()

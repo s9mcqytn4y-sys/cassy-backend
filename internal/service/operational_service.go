@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/domain"
+	"github.com/s9mcqytn4y-sys/cassy-backend/internal/pkg/database"
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/pkg/rbac"
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/repository/postgres"
 )
@@ -880,6 +881,9 @@ func (s *OperationalService) OverrideStock(
 	var result *StockOverrideResult
 	err := s.pins.withPINTx(ctx, actor.Staff.Store.ID, func(tx *sqlx.Tx) error {
 		storeID := actor.Staff.Store.ID
+		if err := requireFeatureFlagTx(ctx, tx, storeID, FeatureStock, ErrStockDisabled); err != nil {
+			return err
+		}
 
 		// Owner PIN or a remote approval, unconditionally (Decision O4, ADR-007)
 		qty := in.NewQuantity
@@ -974,4 +978,86 @@ func (s *OperationalService) OverrideStock(
 // SetPINPolicy applies the configured PIN lockout policy and the email service for owner alerts.
 func (s *OperationalService) SetPINPolicy(policy AuthPolicy, email *EmailService) {
 	s.pins.setPolicy(policy, email)
+}
+
+var ErrOrderNotServable = errors.New("pesanan belum lunas atau masih diolah di dapur")
+
+// ServeOrder marks a paid non-KDS (or ready) order as served from the POS counter, refreshes the
+// table's settled_at timestamp, and broadcasts order.served so TV queues clear immediately.
+func (s *OperationalService) ServeOrder(ctx context.Context, actor *AuthenticatedStaff, orderID uuid.UUID) (*domain.Order, error) {
+	if actor == nil {
+		return nil, ErrInvalidSession
+	}
+	if !actor.Can(rbac.OrderPOSCreate) {
+		return nil, ErrForbidden
+	}
+	storeID := actor.Staff.Store.ID
+	var served *domain.Order
+	err := database.WithTenantTx(ctx, s.db, storeID, func(tx *sqlx.Tx) error {
+		order, _, err := s.orderRepo.GetOrderByIDForUpdate(ctx, tx, storeID, orderID)
+		if errors.Is(err, postgres.ErrOrderNotFound) {
+			return ErrOrderNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if order.Status == domain.OrderStatusServed || order.Status == domain.OrderStatusCompleted {
+			served = order
+			return nil
+		}
+		if order.PaymentStatus != domain.OrderPaymentStatusPaid && order.PaymentStatus != domain.OrderPaymentStatusPartiallyRefunded {
+			return ErrOrderNotServable
+		}
+		if order.Status != domain.OrderStatusQueued && order.Status != domain.OrderStatusReady {
+			return ErrOrderNotServable
+		}
+		var unreadyCount int
+		if err := tx.GetContext(ctx, &unreadyCount, `SELECT COUNT(*) FROM kds_tickets
+			WHERE store_id = $1 AND order_id = $2 AND status IN ('queued', 'preparing')`, storeID, order.ID); err != nil {
+			return err
+		}
+		if unreadyCount > 0 {
+			var flags map[string]bool
+			flags, err = loadFeatureFlagsTx(ctx, tx, storeID)
+			if err != nil {
+				return err
+			}
+			if flags[FeatureKDS] {
+				return ErrOrderNotServable
+			}
+		}
+		now := s.nowFunc().UTC()
+		if _, err := tx.ExecContext(ctx, `UPDATE kds_tickets SET status = 'served', served_at = COALESCE(served_at, $3), updated_at = $3, updated_by_user_id = $4
+			WHERE store_id = $1 AND order_id = $2 AND status IN ('queued', 'preparing', 'ready')`,
+			storeID, order.ID, now, actor.Staff.UserID); err != nil {
+			return err
+		}
+		order.Status = domain.OrderStatusServed
+		if err := s.orderRepo.UpdateOrderStatusAndStock(ctx, tx, order); err != nil {
+			return err
+		}
+		if err := refreshTableSettledTx(ctx, tx, storeID, order.TableSessionID, now); err != nil {
+			return err
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"order_id": order.ID, "order_number": order.OrderNumber, "queue_number": order.QueueNumber,
+			"table_number": order.TableNumber, "status": order.Status,
+		})
+		if err := s.orderRepo.InsertOutboxEvent(ctx, tx, &domain.OutboxEvent{
+			ID: uuid.New(), StoreID: storeID, EventType: "order.served", AggregateType: "order",
+			AggregateID: order.ID.String(), Payload: string(payload), CreatedAt: now,
+		}); err != nil {
+			return err
+		}
+		actorID := actor.Staff.UserID
+		if err := postgres.InsertAuditLog(ctx, tx, &domain.AuditLog{
+			StoreID: storeID, ActorID: &actorID, ActorName: actor.Staff.FullName, Action: "ORDER_SERVED_POS",
+			Reason: "Pesanan ditandai diserahkan dari kasir", ReferenceID: order.OrderNumber, Metadata: string(payload), CreatedAt: now,
+		}); err != nil {
+			return err
+		}
+		served = order
+		return nil
+	})
+	return served, err
 }

@@ -39,9 +39,10 @@ func writeTableError(c *gin.Context, err error) {
 	}
 }
 
-// ListTables handles GET /api/v1/pos/tables?section= (any staff).
+// ListTables handles GET /api/v1/pos/tables?section=&include_archived=true (any staff).
 func (h *TableHandler) ListTables(c *gin.Context) {
-	board, err := h.tables.ListTables(c.Request.Context(), currentStaff(c), c.Query("section"))
+	includeArchived := c.Query("include_archived") == "true" || c.Query("include_archived") == "1"
+	board, err := h.tables.ListTables(c.Request.Context(), currentStaff(c), c.Query("section"), includeArchived)
 	if err != nil {
 		writeTableError(c, err)
 		return
@@ -92,6 +93,20 @@ func (h *TableHandler) ArchiveTable(c *gin.Context) {
 		return
 	}
 	c.Status(http.StatusNoContent)
+}
+
+// UnarchiveTable handles POST /api/v1/pos/tables/:id/unarchive (table.manage).
+func (h *TableHandler) UnarchiveTable(c *gin.Context) {
+	id, ok := pathID(c, "id")
+	if !ok {
+		return
+	}
+	t, err := h.tables.UnarchiveTable(c.Request.Context(), currentStaff(c), id)
+	if err != nil {
+		writeTableError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, t)
 }
 
 // RotateQR handles POST /api/v1/pos/tables/:id/rotate-qr (table.qr.manage).

@@ -461,6 +461,7 @@ type MobileBootstrapResponse struct {
 	Hardware       MobileHardwareInfo       `json:"hardware"`
 	PaymentGateway MobilePaymentGatewayInfo `json:"payment_gateway"`
 	StaffSession   MobileStaffSessionInfo   `json:"staff_session"`
+	Features       map[string]bool          `json:"features,omitempty"`
 }
 
 type MobileAppBrandInfo struct {

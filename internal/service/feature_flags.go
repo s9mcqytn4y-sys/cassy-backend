@@ -38,7 +38,12 @@ var featureDefaults = map[string]bool{
 // Feature flag keys exposed to services and public table bootstrap.
 const (
 	FeatureCallWaiter             = "call_waiter"
+	FeatureKDS                    = "kds"
+	FeatureQueueDisplay           = "queue_display"
+	FeatureOpenBill               = "open_bill"
 	FeatureSplitBill              = "split_bill"
+	FeatureStock                  = "stock"
+	FeatureWhatsApp               = "whatsapp"
 	FeatureGuestSelfCancel        = "guest_self_cancel_enabled"
 	FeatureGuestSplitEqual        = "guest_split_equal_enabled"
 	FeatureGuestSplitByItem       = "guest_split_by_item_enabled"
@@ -50,7 +55,12 @@ const (
 
 // Feature-disabled domain errors returned when an owner turns a capability off.
 var (
+	ErrKDSDisabled               = errors.New("kds is disabled for this store")
+	ErrQueueDisplayDisabled      = errors.New("queue display is disabled for this store")
+	ErrOpenBillDisabled          = errors.New("open bill is disabled for this store")
 	ErrSplitBillDisabled         = errors.New("split bill is disabled for this store")
+	ErrStockDisabled             = errors.New("stock management is disabled for this store")
+	ErrWhatsAppDisabled          = errors.New("whatsapp messaging is disabled for this store")
 	ErrGuestSelfCancelDisabled   = errors.New("guest self-cancel is disabled for this store")
 	ErrSplitMultiPaymentDisabled = errors.New("split share multi-payment is disabled for this store")
 	ErrGuestEmailReceiptDisabled = errors.New("guest email receipt is disabled for this store")

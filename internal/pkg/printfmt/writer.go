@@ -91,11 +91,16 @@ func (p *Writer) Wrap(s, indent string) {
 // QR prints a QR code (model 2, module size 6, error correction M) with GS ( k.
 func (p *Writer) QR(data string) {
 	d := []byte(data)
+	if len(d) > 4096 {
+		d = d[:4096]
+	}
 	n := len(d) + 3
+	pL := byte(n & 0xff)        // #nosec G115 -- n is bounded to [3,4099] and masked to 8 bits
+	pH := byte((n >> 8) & 0xff) // #nosec G115 -- n is bounded to [3,4099] and masked to 8 bits
 	p.Raw([]byte{0x1d, '(', 'k', 4, 0, 49, 65, 50, 0})
 	p.Raw([]byte{0x1d, '(', 'k', 3, 0, 49, 67, 6})
 	p.Raw([]byte{0x1d, '(', 'k', 3, 0, 49, 69, 49})
-	p.Raw([]byte{0x1d, '(', 'k', byte(n % 256), byte(n / 256), 49, 80, 48})
+	p.Raw([]byte{0x1d, '(', 'k', pL, pH, 49, 80, 48})
 	p.Raw(d)
 	p.Raw([]byte{0x1d, '(', 'k', 3, 0, 49, 81, 48})
 	p.buf.WriteByte('\n')

@@ -94,6 +94,18 @@ func (h *DeviceHandler) RevokeDevice(c *gin.Context) {
 	c.JSON(http.StatusOK, d)
 }
 
+// Profile handles GET /api/v1/device/profile: returns device_role, device_prefix, and store feature flags
+// without querying or serializing the full product catalog.
+func (h *DeviceHandler) Profile(c *gin.Context) {
+	out, err := h.devices.Profile(c.Request.Context(), deviceCredential(c))
+	if err != nil {
+		writeDeviceError(c, err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, out)
+}
+
 // Catalog handles GET /api/v1/device/catalog: the POS catalog plus the catalog_version to send back
 // with offline orders.
 func (h *DeviceHandler) Catalog(c *gin.Context) {

@@ -57,6 +57,8 @@ func TestMatrix(t *testing.T) {
 		{domain.RoleManager, rbac.Options{}, rbac.TableQRManage, true},
 		{domain.RoleManager, rbac.Options{}, rbac.DeviceManage, true},
 		{domain.RoleManager, rbac.Options{}, rbac.ReportFinanceRead, true},
+		{domain.RoleManager, rbac.Options{}, rbac.StoreOpsManage, true},
+		{domain.RoleCashier, rbac.Options{}, rbac.StoreOpsManage, false},
 		{domain.RoleManager, rbac.Options{}, rbac.StoreSettingsManage, false},
 		{domain.RoleManager, rbac.Options{}, rbac.StaffManage, false},
 		{domain.RoleManager, rbac.Options{}, rbac.InvoiceManage, false},

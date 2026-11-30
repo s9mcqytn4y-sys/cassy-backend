@@ -14,6 +14,7 @@ type Permission string
 
 const (
 	StoreSettingsManage Permission = "store.settings.manage"
+	StoreOpsManage      Permission = "store.ops.manage"
 	StaffManage         Permission = "staff.manage"
 	CatalogManage       Permission = "catalog.manage"
 	CatalogCostRead     Permission = "catalog.cost.read"
@@ -67,7 +68,7 @@ type Options struct {
 }
 
 var all = []Permission{
-	StoreSettingsManage, StaffManage, CatalogManage, CatalogCostRead, ReportFinanceRead,
+	StoreSettingsManage, StoreOpsManage, StaffManage, CatalogManage, CatalogCostRead, ReportFinanceRead,
 	OrderPOSCreate, OrderReadStore, PaymentTenderDirect, PaymentInitiateGateway, TabManage, SplitBillManage,
 	ShiftOpen, ShiftClose, ShiftForceClose, CashMovementCreate, CashDrawerManage,
 	OrderVoid, PaymentRefund, OrderDiscountApply, StockOverride,
@@ -89,7 +90,7 @@ var cashierBase = []Permission{
 // managerExtra is what a store manager gets on top of the cashier set (K-04). Store settings
 // (BYOK, flags), staff, B2B invoices, cost data and inventory master data stay owner-only.
 var managerExtra = []Permission{
-	ShiftForceClose, CashDrawerManage, ApprovalDecide,
+	StoreOpsManage, ShiftForceClose, CashDrawerManage, ApprovalDecide,
 	CatalogManage, AvailabilityToggleBeverage, AvailabilityToggleFood,
 	KDSBaristaUpdate, KDSKitchenUpdate,
 	TableManage, TableQRManage, DeviceManage, ReportFinanceRead,

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ type GovernanceHandler struct {
 	governance       *service.GovernanceService
 	platformAdminKey string
 	deletionPerIP    *loginFailureLimiter
+	klikitPerIP      *loginFailureLimiter
 }
 
 func NewGovernanceHandler(governance *service.GovernanceService, platformAdminKey string) *GovernanceHandler {
@@ -28,6 +30,7 @@ func NewGovernanceHandler(governance *service.GovernanceService, platformAdminKe
 		governance:       governance,
 		platformAdminKey: strings.TrimSpace(platformAdminKey),
 		deletionPerIP:    newLoginFailureLimiter(20, 15*time.Minute),
+		klikitPerIP:      newLoginFailureLimiter(120, 1*time.Minute),
 	}
 }
 
@@ -258,6 +261,68 @@ func (h *GovernanceHandler) UpsertStorePaymentCredentials(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, out)
+}
+
+// GetStoreKlikitConfig handles GET /api/v1/store/integrations/klikit
+func (h *GovernanceHandler) GetStoreKlikitConfig(c *gin.Context) {
+	out, err := h.governance.GetStoreKlikitConfig(c.Request.Context(), currentStaff(c))
+	if err != nil {
+		writeGovernanceError(c, err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, out)
+}
+
+// UpsertStoreKlikitConfig handles PUT /api/v1/store/integrations/klikit
+func (h *GovernanceHandler) UpsertStoreKlikitConfig(c *gin.Context) {
+	var in service.KlikitConfigInput
+	if !bindJSON(c, &in) {
+		return
+	}
+	out, err := h.governance.UpsertStoreKlikitConfig(c.Request.Context(), currentStaff(c), in)
+	if err != nil {
+		writeGovernanceError(c, err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, out)
+}
+
+// HandleKlikitWebhook handles POST /api/v1/integrations/klikit/webhook/:store_slug
+func (h *GovernanceHandler) HandleKlikitWebhook(c *gin.Context) {
+	ip := c.ClientIP()
+	if h.klikitPerIP != nil && h.klikitPerIP.Blocked(ip) {
+		authError(c, http.StatusTooManyRequests, "TOO_MANY_REQUESTS", "Terlalu banyak permintaan webhook.")
+		return
+	}
+	if h.klikitPerIP != nil {
+		h.klikitPerIP.RecordFailure(ip)
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, MaxWebhookBodyBytes)
+	body, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "payload too large or unreadable"})
+		return
+	}
+	sig := strings.TrimSpace(c.GetHeader("X-Klikit-Signature"))
+	if sig == "" {
+		sig = strings.TrimSpace(c.GetHeader("X-Hub-Signature-256"))
+	}
+	if sig == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "missing webhook signature"})
+		return
+	}
+	res, err := h.governance.ProcessKlikitWebhook(c.Request.Context(), c.Param("store_slug"), sig, body)
+	if err != nil {
+		if errors.Is(err, service.ErrInvalidKlikitSignature) {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid webhook signature"})
+			return
+		}
+		writeGovernanceError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "ok", "result": res})
 }
 
 // GetStoreCMS handles GET /api/v1/store/cms

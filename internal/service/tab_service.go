@@ -224,6 +224,52 @@ func (s *TabService) OpenTab(ctx context.Context, actor *AuthenticatedStaff, in 
 			return err
 		}
 
+		if err := requireFeatureFlagTx(ctx, tx, storeID, FeatureOpenBill, ErrOpenBillDisabled); err != nil {
+			return err
+		}
+
+		currentTime := s.nowFunc().UTC()
+		var tableSessionID *uuid.UUID
+		if in.TableID != nil {
+			tblRepo := postgres.NewTableRepository()
+			tbl, tblErr := tblRepo.GetTable(ctx, tx, storeID, *in.TableID, true)
+			if errors.Is(tblErr, postgres.ErrTableNotFound) {
+				return ErrTableNotFound
+			}
+			if tblErr != nil {
+				return tblErr
+			}
+			if !tbl.IsActive {
+				return ErrTableInactive
+			}
+			if in.TableNumber == "" {
+				in.TableNumber = tbl.TableNumber
+			}
+			sess, sessErr := tblRepo.GetOpenSessionForUpdate(ctx, tx, storeID, tbl.ID)
+			if sessErr != nil {
+				return sessErr
+			}
+			if sess == nil {
+				sess = &domain.TableSession{
+					ID: uuid.New(), StoreID: storeID, TableID: tbl.ID, Status: domain.TableSessionOpen,
+					OpenedAt: currentTime, OpenedVia: "staff", OpenedByUserID: &actorUserID,
+				}
+				if err := tblRepo.InsertSession(ctx, tx, sess); err != nil {
+					return err
+				}
+				sessPayload, _ := json.Marshal(map[string]any{
+					"session_id": sess.ID, "table_id": tbl.ID, "table_number": tbl.TableNumber, "actor_user_id": actorUserID,
+				})
+				if err := s.orderRep.InsertOutboxEvent(ctx, tx, &domain.OutboxEvent{
+					ID: uuid.New(), StoreID: storeID, EventType: "table.session_opened", AggregateType: "table_session",
+					AggregateID: sess.ID.String(), Payload: string(sessPayload), CreatedAt: currentTime,
+				}); err != nil {
+					return err
+				}
+			}
+			tableSessionID = &sess.ID
+		}
+
 		// 3. Race condition guard on table label via PostgreSQL advisory lock (A3)
 		if err := s.repo.AcquireTabLabelLock(ctx, tx, storeID, label); err != nil {
 			return fmt.Errorf("failed to acquire tab label advisory lock: %w", err)
@@ -252,7 +298,6 @@ func (s *TabService) OpenTab(ctx context.Context, actor *AuthenticatedStaff, in 
 			return ErrStoreInactive
 		}
 
-		currentTime := s.nowFunc().UTC()
 		orderNum, queueNum, err := AllocateOrderIdentity(ctx, tx, s.orderRep, store, storeID, currentTime)
 		if err != nil {
 			return err
@@ -276,6 +321,7 @@ func (s *TabService) OpenTab(ctx context.Context, actor *AuthenticatedStaff, in 
 			StockStatus:         domain.OrderStockStatusReserved,
 			CreatedByUserID:     &actorUserID,
 			TableID:             in.TableID,
+			TableSessionID:      tableSessionID,
 			SubtotalAmount:      0,
 			DiscountAmount:      0,
 			TaxAmount:           0,
@@ -922,12 +968,15 @@ func lineShare(subtotal int64, quantity, units int) int64 {
 // allocateSplits divides an order into payment splits (full, equal, or by_item); nothing is written.
 func allocateSplits(order *domain.Order, items []domain.OrderItem, in CloseTabInput, strategy string, now time.Time) ([]domain.PaymentSplit, []domain.PaymentSplitItem, error) {
 	storeID := order.StoreID
+	netOrderSubtotal := order.SubtotalAmount - order.DiscountAmount
+	if netOrderSubtotal < 0 {
+		netOrderSubtotal = 0
+	}
 	var splits []domain.PaymentSplit
 	var splitItems []domain.PaymentSplitItem
 
 	switch strategy {
 	case "full":
-		// Single-payer tab: 1 full split
 		splitID := uuid.New()
 		splits = []domain.PaymentSplit{
 			{
@@ -937,7 +986,7 @@ func allocateSplits(order *domain.Order, items []domain.OrderItem, in CloseTabIn
 				SplitNumber:         1,
 				Label:               "Main Bill",
 				SplitMode:           domain.SplitModeFull,
-				SubtotalAmount:      order.SubtotalAmount,
+				SubtotalAmount:      netOrderSubtotal,
 				TaxAmount:           order.TaxAmount,
 				ServiceChargeAmount: order.ServiceChargeAmount,
 				TotalAmount:         order.TotalAmount,
@@ -953,11 +1002,11 @@ func allocateSplits(order *domain.Order, items []domain.OrderItem, in CloseTabIn
 			return nil, nil, fmt.Errorf("%w: got %d, expected 2-20", ErrInvalidSplitCount, in.SplitCount)
 		}
 		n := in.SplitCount
-		baseSubtotal := order.SubtotalAmount / int64(n)
+		baseSubtotal := netOrderSubtotal / int64(n)
 		baseTax := order.TaxAmount / int64(n)
 		baseService := order.ServiceChargeAmount / int64(n)
 
-		remSubtotal := order.SubtotalAmount - (baseSubtotal * int64(n))
+		remSubtotal := netOrderSubtotal - (baseSubtotal * int64(n))
 		remTax := order.TaxAmount - (baseTax * int64(n))
 		remService := order.ServiceChargeAmount - (baseService * int64(n))
 
@@ -968,7 +1017,6 @@ func allocateSplits(order *domain.Order, items []domain.OrderItem, in CloseTabIn
 			tax := baseTax
 			svc := baseService
 
-			// Remainder deterministic allocation: Split #1 gets all rounding remainders
 			if i == 0 {
 				sub += remSubtotal
 				tax += remTax
@@ -997,13 +1045,15 @@ func allocateSplits(order *domain.Order, items []domain.OrderItem, in CloseTabIn
 				UpdatedAt:           now,
 			}
 		}
+		if err := domain.ValidateSplitAllocations(order.TotalAmount, items, splits); err != nil {
+			return nil, nil, fmt.Errorf("%w: %v", ErrItemAllocationMismatch, err)
+		}
 
 	case "by_item":
 		if len(in.Splits) < 2 || len(in.Splits) > 20 {
 			return nil, nil, fmt.Errorf("%w: got %d splits, expected 2-20", ErrInvalidSplitCount, len(in.Splits))
 		}
 
-		// Validate item allocations
 		itemMap := make(map[uuid.UUID]domain.OrderItem, len(items))
 		for _, it := range items {
 			itemMap[it.ID] = it
@@ -1026,7 +1076,6 @@ func allocateSplits(order *domain.Order, items []domain.OrderItem, in CloseTabIn
 			}
 		}
 
-		// Every single purchased unit must be allocated exactly once
 		for _, it := range items {
 			alloc := allocatedQty[it.ID]
 			if alloc != it.Quantity {
@@ -1036,14 +1085,12 @@ func allocateSplits(order *domain.Order, items []domain.OrderItem, in CloseTabIn
 		}
 
 		splits = make([]domain.PaymentSplit, len(in.Splits))
-		var cumTax, cumService int64
-		// Units of each line already given out; a line's subtotal is shared exactly, so a promo or bundle
-		// line whose subtotal does not divide by its quantity loses no rupiah.
+		var cumDiscount, cumTax, cumService int64
 		doneQty := make(map[uuid.UUID]int, len(items))
 
 		for sIdx, spInput := range in.Splits {
 			spID := uuid.New()
-			var splitSubtotal int64
+			var grossSplitSubtotal int64
 			var thisSplitItems []domain.PaymentSplitItem
 
 			for _, itAlloc := range spInput.Items {
@@ -1051,7 +1098,7 @@ func allocateSplits(order *domain.Order, items []domain.OrderItem, in CloseTabIn
 				done := doneQty[it.ID]
 				doneQty[it.ID] = done + itAlloc.Quantity
 				itemAllocTotal := lineShare(it.SubtotalAmount, it.Quantity, done+itAlloc.Quantity) - lineShare(it.SubtotalAmount, it.Quantity, done)
-				splitSubtotal += itemAllocTotal
+				grossSplitSubtotal += itemAllocTotal
 
 				psi := domain.PaymentSplitItem{
 					ID:              uuid.New(),
@@ -1063,18 +1110,40 @@ func allocateSplits(order *domain.Order, items []domain.OrderItem, in CloseTabIn
 					CreatedAt:       now,
 				}
 				thisSplitItems = append(thisSplitItems, psi)
-				splitItems = append(splitItems, psi)
 			}
 
-			// Proportional tax and service charge
-			var splitTax, splitService int64
-			if order.SubtotalAmount > 0 {
-				splitService = (order.ServiceChargeAmount * splitSubtotal) / order.SubtotalAmount
-				splitTax = (order.TaxAmount * splitSubtotal) / order.SubtotalAmount
-			}
-
-			// Remainder deterministic allocation: Last split absorbs residual rounding
 			isLastSplit := sIdx == len(in.Splits)-1
+			var splitDiscount int64
+			if order.DiscountAmount > 0 && order.SubtotalAmount > 0 {
+				if isLastSplit {
+					splitDiscount = order.DiscountAmount - cumDiscount
+				} else {
+					splitDiscount = (order.DiscountAmount * grossSplitSubtotal) / order.SubtotalAmount
+					cumDiscount += splitDiscount
+				}
+			}
+			splitSubtotal := grossSplitSubtotal - splitDiscount
+			if splitDiscount > 0 && grossSplitSubtotal > 0 && len(thisSplitItems) > 0 {
+				var cumItemDiscount int64
+				for idx := range thisSplitItems {
+					var itemDisc int64
+					if idx == len(thisSplitItems)-1 {
+						itemDisc = splitDiscount - cumItemDiscount
+					} else {
+						itemDisc = (splitDiscount * thisSplitItems[idx].AllocatedAmount) / grossSplitSubtotal
+						cumItemDiscount += itemDisc
+					}
+					thisSplitItems[idx].AllocatedAmount -= itemDisc
+				}
+			}
+			splitItems = append(splitItems, thisSplitItems...)
+
+			var splitTax, splitService int64
+			if netOrderSubtotal > 0 {
+				splitService = (order.ServiceChargeAmount * splitSubtotal) / netOrderSubtotal
+				splitTax = (order.TaxAmount * splitSubtotal) / netOrderSubtotal
+			}
+
 			if isLastSplit {
 				splitService = order.ServiceChargeAmount - cumService
 				splitTax = order.TaxAmount - cumTax
@@ -1108,7 +1177,6 @@ func allocateSplits(order *domain.Order, items []domain.OrderItem, in CloseTabIn
 			}
 		}
 
-		// Validate complete split math integrity
 		if err := domain.ValidateSplitAllocations(order.TotalAmount, items, splits); err != nil {
 			return nil, nil, fmt.Errorf("%w: %v", ErrItemAllocationMismatch, err)
 		}

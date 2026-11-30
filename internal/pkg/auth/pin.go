@@ -123,10 +123,10 @@ func VerifyPIN(pin, encoded string) (bool, error) {
 		return false, ErrPINHashFormat
 	}
 	want, err := base64.RawStdEncoding.DecodeString(parts[5])
-	if err != nil || len(want) < 16 {
+	if err != nil || len(want) < 16 || len(want) > 128 {
 		return false, ErrPINHashFormat
 	}
-	got := argon2.IDKey([]byte(pin), salt, iterations, memory, threads, uint32(len(want)))
+	got := argon2.IDKey([]byte(pin), salt, iterations, memory, threads, uint32(len(want))) // #nosec G115 -- len(want) bounded to [16,128] above
 	return subtle.ConstantTimeCompare(got, want) == 1, nil
 }
 

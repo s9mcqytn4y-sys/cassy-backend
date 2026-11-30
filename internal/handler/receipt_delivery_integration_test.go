@@ -166,6 +166,13 @@ func TestReceiptDeliveryIntegration(t *testing.T) {
 	t.Run("WhatsAppNeedsTheDriver", func(t *testing.T) {
 		expect(send(paid, "whatsapp", phone), http.StatusServiceUnavailable, "WHATSAPP_UNAVAILABLE")
 		messages.SetWhatsApp(waOut)
+		expect(send(paid, "whatsapp", phone), http.StatusForbidden, "WHATSAPP_DISABLED")
+		inStore(func(tx *sqlx.Tx) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO store_feature_flags (store_id, flag_key, enabled, updated_by, updated_at)
+				VALUES ($1, 'whatsapp', true, $2, NOW())
+				ON CONFLICT (store_id, flag_key) DO UPDATE SET enabled = true`, storeID, uuid.New())
+			return err
+		})
 		expect(send(paid, "whatsapp", phone), http.StatusAccepted, "")
 	})
 

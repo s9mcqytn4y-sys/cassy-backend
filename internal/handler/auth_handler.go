@@ -26,6 +26,7 @@ const (
 type AuthHandler struct {
 	authService *service.AuthService
 	limiter     *loginFailureLimiter
+	smsLimiter  *loginFailureLimiter
 	// DefaultStoreSlug fills an omitted store_slug (single-cafe deployments, DEFAULT_STORE_SLUG).
 	DefaultStoreSlug string
 }
@@ -34,6 +35,7 @@ func NewAuthHandler(authService *service.AuthService) *AuthHandler {
 	return &AuthHandler{
 		authService: authService,
 		limiter:     newLoginFailureLimiter(20, 15*time.Minute),
+		smsLimiter:  newLoginFailureLimiter(10, 15*time.Minute),
 	}
 }
 
