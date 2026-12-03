@@ -66,6 +66,9 @@ func (t *baseOverrideTransport) RoundTrip(req *http.Request) (*http.Response, er
 
 type Client struct {
 	serverKey              string
+	signatureSecretKey     string
+	merchantID             string
+	credentialKind         string
 	env                    midtrans.EnvironmentType
 	defaultNotificationURL string
 	qrisAcquirer           string
@@ -75,7 +78,8 @@ func NewClient(cfg *config.Config) *Client {
 	if cfg == nil {
 		return NewClientWithKey("", false)
 	}
-	c := NewClientWithKey(cfg.MidtransServerKey, cfg.MidtransIsProduction)
+	c := NewClientWithKey(cfg.MidtransServerKey, cfg.MidtransIsProduction).WithSignatureSecretKey(cfg.MidtransSignatureSecretKey)
+	c = c.WithMerchantIdentity("default", cfg.MidtransMerchantID)
 	base := strings.TrimRight(strings.TrimSpace(cfg.AppPublicURL), "/")
 	if strings.HasPrefix(strings.ToLower(base), "https://") {
 		c.defaultNotificationURL = base + "/api/v1/payments/midtrans/webhook"
@@ -99,6 +103,35 @@ func NewClientWithKey(serverKey string, isProduction bool) *Client {
 		env:          env,
 		qrisAcquirer: "gopay",
 	}
+}
+
+// WithSignatureSecretKey returns a copy configured to verify webhooks separately.
+// When key is empty, verification uses the legacy server key.
+func (c *Client) WithSignatureSecretKey(key string) *Client {
+	cp := *c
+	cp.signatureSecretKey = strings.TrimSpace(key)
+	return &cp
+}
+
+// WithMerchantIdentity returns a copy carrying non-secret transaction provenance.
+func (c *Client) WithMerchantIdentity(kind, merchantID string) *Client {
+	cp := *c
+	cp.credentialKind = kind
+	cp.merchantID = strings.TrimSpace(merchantID)
+	return &cp
+}
+
+// MerchantIdentity returns the credential kind, merchant and environment used for a charge.
+// A client without a merchant ID has no persistable identity.
+func (c *Client) MerchantIdentity() (kind, merchantID, environment string) {
+	if c.merchantID == "" || c.credentialKind == "" {
+		return "", "", ""
+	}
+	environment = "sandbox"
+	if c.env == midtrans.Production {
+		environment = "production"
+	}
+	return c.credentialKind, c.merchantID, environment
 }
 
 // WithQRISAcquirer returns a shallow copy configured with the allowed QRIS acquirer ("gopay" or "airpay shopee").
@@ -329,22 +362,21 @@ func (c *Client) ChargeBankTransfer(order *domain.Order, bank string) (*coreapi.
 }
 
 // VerifySignature verifies Midtrans notification signature key using the raw gross_amount string.
-// Formula: SHA512(order_id + status_code + gross_amount + server_key)
+// An explicit signature secret replaces the legacy server key for verification.
 func (c *Client) VerifySignature(orderID, statusCode, grossAmount, incomingSignature string) bool {
-	raw := orderID + statusCode + grossAmount + c.serverKey
-	hasher := sha512.New()
-	hasher.Write([]byte(raw))
-	expectedSignature := hex.EncodeToString(hasher.Sum(nil))
-
-	providedSignature, err := hex.DecodeString(strings.TrimSpace(incomingSignature))
-	if err != nil || len(providedSignature) != sha512.Size {
+	key := c.signatureSecretKey
+	if key == "" {
+		key = c.serverKey
+	}
+	if key == "" {
 		return false
 	}
-	expectedBytes, err := hex.DecodeString(expectedSignature)
-	if err != nil {
+	provided, err := hex.DecodeString(strings.TrimSpace(incomingSignature))
+	if err != nil || len(provided) != sha512.Size {
 		return false
 	}
-	return subtle.ConstantTimeCompare(expectedBytes, providedSignature) == 1
+	expected := sha512.Sum512([]byte(orderID + statusCode + grossAmount + key))
+	return subtle.ConstantTimeCompare(expected[:], provided) == 1
 }
 
 // ParseGrossAmountIDR parses a Midtrans gross_amount string (e.g. "58905.00" or "58905")

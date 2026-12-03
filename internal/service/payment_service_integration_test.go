@@ -27,6 +27,10 @@ type fakeGatewayClient struct {
 	refundFunc  func(ctx context.Context, providerOrderID, refundKey string, amount int64) (*coreapi.RefundResponse, error)
 }
 
+func (*fakeGatewayClient) MerchantIdentity() (string, string, string) {
+	return "default", "fixture-default", "sandbox"
+}
+
 func (f *fakeGatewayClient) ChargeCoreAPI(ctx context.Context, input midtrans.ChargeRequest) (*coreapi.ChargeResponse, error) {
 	f.mu.Lock()
 	f.chargeCalls++
@@ -542,14 +546,17 @@ func TestPaymentServiceIntegration_EndToEnd(t *testing.T) {
 
 		// 3A. Valid settlement webhook commits payment, split, order, stock, and outbox
 		whInput := service.MidtransWebhookInput{
-			OrderID:           providerOrderID,
-			TransactionID:     payInit.Payment.TransactionID,
-			StatusCode:        "200",
-			TransactionStatus: "settlement",
-			GrossAmount:       "41580.00",
-			FraudStatus:       "accept",
-			PaymentType:       "qris",
-			Currency:          "IDR",
+			SharedCallback:             true,
+			VerifiedDefaultMerchantID:  "fixture-default",
+			VerifiedDefaultEnvironment: "sandbox",
+			OrderID:                    providerOrderID,
+			TransactionID:              payInit.Payment.TransactionID,
+			StatusCode:                 "200",
+			TransactionStatus:          "settlement",
+			GrossAmount:                "41580.00",
+			FraudStatus:                "accept",
+			PaymentType:                "qris",
+			Currency:                   "IDR",
 		}
 		whRes1, err := paymentSvc.ProcessMidtransWebhook(ctx, whInput, `{"transaction_status":"settlement","status_code":"200"}`)
 		if err != nil {

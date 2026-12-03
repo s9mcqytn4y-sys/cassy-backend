@@ -46,6 +46,7 @@ var (
 func (s *OperationalService) SetGateway(g GatewayClient) { s.gateway = g }
 
 type gatewayRefundRequest struct {
+	Payment         domain.Payment
 	ID              uuid.UUID
 	ProviderOrderID string
 	Amount          int64
@@ -57,7 +58,7 @@ type gatewayRefundRequest struct {
 func (s *OperationalService) openGatewayRefundTx(ctx context.Context, tx *sqlx.Tx, order *domain.Order, payment *domain.Payment,
 	amount int64, lineQty map[uuid.UUID]int, allLines, restoreStock, cancelTender bool, reason string,
 	actor *AuthenticatedStaff, approvedBy *uuid.UUID, now time.Time) (*gatewayRefundRequest, error) {
-	if s.gateway == nil || cancelTender || payment.Provider != "midtrans" || !gatewayRefundMethods[payment.Method] {
+	if payment.GatewayCredentialKind == "" || s.gateway == nil || cancelTender || payment.Provider != "midtrans" || !gatewayRefundMethods[payment.Method] {
 		return nil, ErrGatewayRefundUnsupported
 	}
 	if amount != payment.Amount {
@@ -70,7 +71,7 @@ func (s *OperationalService) openGatewayRefundTx(ctx context.Context, tx *sqlx.T
 		}
 	}
 	linesJSON, _ := json.Marshal(lineQty)
-	req := &gatewayRefundRequest{ID: uuid.New(), ProviderOrderID: payment.ProviderOrderID, Amount: amount, Reason: reason}
+	req := &gatewayRefundRequest{Payment: *payment, ID: uuid.New(), ProviderOrderID: payment.ProviderOrderID, Amount: amount, Reason: reason}
 	_, err := tx.ExecContext(ctx, `INSERT INTO gateway_refunds (id, store_id, payment_id, order_id, amount, lines, all_lines, restore_stock,
 		reason, actor_id, approved_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)`,
 		req.ID, actor.Staff.Store.ID, payment.ID, order.ID, amount, linesJSON, allLines, restoreStock, reason, actor.Staff.UserID, approvedBy, now)
@@ -87,14 +88,17 @@ func (s *OperationalService) openGatewayRefundTx(ctx context.Context, tx *sqlx.T
 // (waiting for bank_confirmed_at), 202 or a business error → failed, transport error → left pending for
 // the reconciliation worker.
 func (s *OperationalService) dispatchGatewayRefund(ctx context.Context, storeID uuid.UUID, req *gatewayRefundRequest) (string, error) {
-	gw, callErr := s.gatewayForStore(ctx, storeID)
+	gw, gatewayErr := gatewayForPayment(ctx, s.db, storeID, s.gatewayResolver, s.gateway, req.Payment)
 	var resp *coreapi.RefundResponse
-	if callErr == nil {
+	var callErr error
+	if gatewayErr == nil {
 		resp, callErr = gw.DirectRefund(ctx, req.ProviderOrderID, req.ID.String(), req.Amount, req.Reason)
 	}
 	status, providerStatus, failure := "pending", "", ""
 	switch {
-	case callErr != nil:
+	case gatewayErr != nil:
+		status, failure = "failed", "original payment gateway unavailable; no provider request sent"
+	case callErr != nil || resp == nil:
 		log.Printf("[REFUND] gateway refund %s unanswered: %v", req.ID, callErr)
 	case resp.StatusCode == "200":
 		status, providerStatus = "requested", resp.StatusCode
@@ -108,6 +112,9 @@ func (s *OperationalService) dispatchGatewayRefund(ctx context.Context, storeID 
 	})
 	if err != nil {
 		return "", err
+	}
+	if gatewayErr != nil {
+		return status, fmt.Errorf("%w: %v", ErrGatewayRefundUnsupported, gatewayErr)
 	}
 	if status == "failed" {
 		return status, fmt.Errorf("%w (%s)", ErrGatewayRefundDenied, failure)
@@ -195,14 +202,20 @@ func (s *PaymentService) ReconcileGatewayRefunds(ctx context.Context, staleAfter
 	}
 	for _, storeID := range stores {
 		var open []struct {
-			ID              uuid.UUID `db:"id"`
-			PaymentID       uuid.UUID `db:"payment_id"`
-			ProviderOrderID string    `db:"provider_order_id"`
-			Status          string    `db:"status"`
-			CreatedAt       time.Time `db:"created_at"`
+			ID                 uuid.UUID `db:"id"`
+			PaymentID          uuid.UUID `db:"payment_id"`
+			ProviderOrderID    string    `db:"provider_order_id"`
+			Status             string    `db:"status"`
+			CreatedAt          time.Time `db:"created_at"`
+			GatewayKind        string    `db:"gateway_credential_kind"`
+			GatewayMerchant    string    `db:"gateway_merchant_id"`
+			GatewayEnvironment string    `db:"gateway_environment"`
 		}
 		if err := database.WithTenantTx(ctx, s.db, storeID, func(tx *sqlx.Tx) error {
-			return tx.SelectContext(ctx, &open, `SELECT g.id, g.payment_id, p.provider_order_id, g.status, g.created_at
+			return tx.SelectContext(ctx, &open, `SELECT g.id, g.payment_id, p.provider_order_id, g.status, g.created_at,
+                COALESCE(p.gateway_credential_kind, '') AS gateway_credential_kind,
+                COALESCE(p.gateway_merchant_id, '') AS gateway_merchant_id,
+                COALESCE(p.gateway_environment, '') AS gateway_environment
 				FROM gateway_refunds g JOIN payments p ON p.store_id = g.store_id AND p.id = g.payment_id
 				WHERE g.store_id = $1 AND g.status IN ('pending', 'requested') AND g.updated_at < $2 LIMIT 20`, storeID, now.Add(-staleAfter))
 		}); err != nil {
@@ -212,14 +225,16 @@ func (s *PaymentService) ReconcileGatewayRefunds(ctx context.Context, staleAfter
 		if len(open) == 0 {
 			continue
 		}
-		gw, err := s.gatewayForStore(ctx, storeID)
-		if err != nil {
-			log.Printf("[REFUND RECONCILE] store %s: gateway unavailable: %v", storeID, err)
-			continue
-		}
 		for _, g := range open {
-			resp, err := gw.CheckTransaction(ctx, g.ProviderOrderID)
+			gw, err := gatewayForPayment(ctx, s.db, storeID, s.storeGatewayResolver, s.midtransClient, domain.Payment{
+				GatewayCredentialKind: g.GatewayKind, GatewayMerchantID: g.GatewayMerchant, GatewayEnvironment: g.GatewayEnvironment,
+			})
 			if err != nil {
+				log.Printf("[REFUND RECONCILE] gateway refund %s: original gateway unavailable: %v", g.ID, err)
+				continue
+			}
+			resp, err := gw.CheckTransaction(ctx, g.ProviderOrderID)
+			if err != nil || resp == nil {
 				log.Printf("[REFUND RECONCILE] gateway refund %s: status lookup failed: %v", g.ID, err)
 				continue
 			}

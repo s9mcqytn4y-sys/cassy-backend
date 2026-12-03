@@ -56,8 +56,8 @@ func (s *PaymentService) ProcessMidtransWebhook(
 	if err != nil {
 		return nil, err
 	}
-	if input.TenantStoreID != uuid.Nil && resolved.StoreID != input.TenantStoreID {
-		return nil, ErrPaymentNotFound
+	if input.VerifiedByok.StoreID != uuid.Nil && resolved.StoreID != input.VerifiedByok.StoreID {
+		return nil, fmt.Errorf("%w: verified tenant does not own payment", ErrInvalidMidtransWebhook)
 	}
 
 	// Midtrans notifications can be delivered out of order. If local state is already
@@ -69,13 +69,31 @@ func (s *PaymentService) ProcessMidtransWebhook(
 	refundOrChargeback := mappedStatus == domain.PaymentStatusRefunded || mappedStatus == domain.PaymentStatusPartiallyRefunded ||
 		mappedStatus == domain.PaymentStatusChargeback || mappedStatus == domain.PaymentStatusPartialChargeback
 	if resolved.CurrentStatus == domain.PaymentStatusPaid && mappedStatus != domain.PaymentStatusPaid && !refundOrChargeback {
-		gateway, statusErr := s.gatewayForStore(ctx, resolved.StoreID)
+		var snapshot domain.Payment
+		err := database.WithReadOnlyTenantTx(ctx, s.db, resolved.StoreID, func(tx *sqlx.Tx) error {
+			if err := tx.GetContext(ctx, &snapshot, `
+				SELECT COALESCE(gateway_credential_kind, '') AS gateway_credential_kind,
+				       COALESCE(gateway_merchant_id, '') AS gateway_merchant_id,
+				       COALESCE(gateway_environment, '') AS gateway_environment
+				FROM payments WHERE store_id = $1 AND id = $2
+			`, resolved.StoreID, resolved.PaymentID); err != nil {
+				return err
+			}
+			return validateWebhookGateway(input, &snapshot)
+		})
+		if err != nil {
+			return nil, err
+		}
+		gateway, statusErr := gatewayForPayment(ctx, s.db, resolved.StoreID, s.storeGatewayResolver, s.midtransClient, snapshot)
 		var latest *coreapi.TransactionStatusResponse
 		if statusErr == nil {
 			latest, statusErr = gateway.CheckTransaction(ctx, input.OrderID)
 		}
 		if statusErr != nil {
 			return nil, fmt.Errorf("failed to reconcile out-of-order Midtrans notification: %w", statusErr)
+		}
+		if latest == nil {
+			return nil, ErrPaymentReconciliation
 		}
 		if _, mapErr := midtrans.MapMidtransStatus(latest.TransactionStatus, latest.FraudStatus); mapErr != nil {
 			return nil, fmt.Errorf("%w: provider status lookup returned unsupported state", ErrPaymentReconciliation)
@@ -96,6 +114,10 @@ func (s *PaymentService) ProcessMidtransWebhook(
 		}
 		if payment.ID != resolved.PaymentID || payment.OrderID != order.ID {
 			return fmt.Errorf("%w: resolver and tenant-scoped payment row disagree", ErrPaymentReconciliation)
+		}
+
+		if err := validateWebhookGateway(input, payment); err != nil {
+			return err
 		}
 
 		orderID := order.ID
@@ -134,6 +156,23 @@ func (s *PaymentService) ProcessMidtransWebhook(
 			result.Duplicate = true
 			return nil
 		}
+		completeNotification := func() error {
+			if err := s.paymentRepo.MarkNotificationProcessed(ctx, tx, resolved.StoreID, logEntry.ID); err != nil {
+				return err
+			}
+			verified := input.VerifiedByok
+			if ignoreIncoming || verified.KeyVersion <= 0 || payment.GatewayCredentialKind != "byok" {
+				return nil
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE store_payment_credentials
+				SET webhook_verified_at = $3
+				WHERE store_id = $1 AND key_version = $2 AND is_enabled AND webhook_verified_at IS NULL
+			`, verified.StoreID, verified.KeyVersion, s.nowFunc().UTC()); err != nil {
+				return fmt.Errorf("record BYOK callback evidence: %w", err)
+			}
+			return nil
+		}
 
 		// Refund and chargeback transitions require a separate ledger workflow. Preserve
 		// the signed event for reconciliation, but do not mutate financial totals here.
@@ -152,7 +191,7 @@ func (s *PaymentService) ProcessMidtransWebhook(
 				}
 				if n > 0 {
 					result.Status = mappedStatus
-					return s.paymentRepo.MarkNotificationProcessed(ctx, tx, resolved.StoreID, logEntry.ID)
+					return completeNotification()
 				}
 			}
 			message := "refund/chargeback event stored for dedicated reconciliation workflow"
@@ -177,12 +216,9 @@ func (s *PaymentService) ProcessMidtransWebhook(
 		}
 
 		if ignoreIncoming || !domain.CanTransitionPaymentStatus(payment.Status, mappedStatus) {
-			if err := s.paymentRepo.MarkNotificationProcessed(ctx, tx, resolved.StoreID, logEntry.ID); err != nil {
-				return err
-			}
 			result.Ignored = true
 			result.Status = payment.Status
-			return nil
+			return completeNotification()
 		}
 
 		priorStatus := payment.Status
@@ -236,9 +272,7 @@ func (s *PaymentService) ProcessMidtransWebhook(
 		}
 
 		if !result.Anomaly {
-			if err := s.paymentRepo.MarkNotificationProcessed(ctx, tx, resolved.StoreID, logEntry.ID); err != nil {
-				return err
-			}
+			return completeNotification()
 		}
 		return nil
 	})
@@ -281,4 +315,26 @@ func midtransWebhookEventHash(input MidtransWebhookInput, grossAmount int64, ref
 	})
 	sum := sha256.Sum256(canonical)
 	return hex.EncodeToString(sum[:])
+}
+
+// validateWebhookGateway rejects callbacks whose verified credentials cannot own the payment.
+func validateWebhookGateway(input MidtransWebhookInput, payment *domain.Payment) error {
+	verified := input.VerifiedByok
+	if verified.StoreID != uuid.Nil {
+		if payment.GatewayCredentialKind == "" && !verified.RequiresSnapshot {
+			return nil
+		}
+		if payment.GatewayCredentialKind != "byok" || payment.GatewayMerchantID != verified.MerchantID ||
+			payment.GatewayEnvironment != verified.Environment {
+			return fmt.Errorf("%w: BYOK gateway identity does not match payment", ErrInvalidMidtransWebhook)
+		}
+	}
+	if input.SharedCallback && payment.GatewayCredentialKind != "" {
+		if payment.GatewayCredentialKind != "default" ||
+			payment.GatewayMerchantID != input.VerifiedDefaultMerchantID ||
+			payment.GatewayEnvironment != input.VerifiedDefaultEnvironment {
+			return fmt.Errorf("%w: default gateway identity does not match payment", ErrInvalidMidtransWebhook)
+		}
+	}
+	return nil
 }

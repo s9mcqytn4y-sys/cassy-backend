@@ -1,0 +1,1 @@
+ALTER TABLE platform_invoices DROP COLUMN gateway_credentials_ciphertext;

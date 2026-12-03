@@ -106,7 +106,8 @@ func wireHandlers(workerCtx context.Context, cfg *config.Config, db *sqlx.DB, hu
 	)
 	h.offline = handler.NewOfflineHandler(service.NewOfflineSyncService(db, orderService, paymentService))
 	if cfg.PlatformMidtransServerKey != "" {
-		h.midtrans.SetPlatformClient(midtrans.NewClientWithKey(cfg.PlatformMidtransServerKey, cfg.PlatformMidtransIsProduction))
+		h.midtrans.SetPlatformClient(midtrans.NewClientWithKey(cfg.PlatformMidtransServerKey, cfg.PlatformMidtransIsProduction).
+			WithSignatureSecretKey(cfg.PlatformMidtransSignatureSecretKey))
 	}
 	h.midtrans.SetPaymentService(paymentService)
 	h.midtrans.SetGovernanceService(governanceService)
@@ -127,7 +128,7 @@ func wireHandlers(workerCtx context.Context, cfg *config.Config, db *sqlx.DB, hu
 	)
 	operationalService.SetPINPolicy(authPolicy, emailService)
 	operationalService.SetGateway(midtransClient) // RF1-a Direct Refund
-	operationalService.SetGatewayResolver(governanceService.ResolveStoreGatewayClientTx, cfg.AppEnv == "production")
+	operationalService.SetGatewayResolver(governanceService.ResolveStoreGatewayClientTx)
 	h.pos.SetOperational(operationalService)
 
 	h.approval = handler.NewApprovalHandler(service.NewApprovalService(db, operationalService))

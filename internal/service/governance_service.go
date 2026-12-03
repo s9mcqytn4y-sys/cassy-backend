@@ -50,12 +50,6 @@ func WithGovernanceGatewayBuilder(fn func(serverKey string, isProduction bool) G
 	}
 }
 
-func WithPlatformGatewayClient(client GatewayClient) GovernanceOption {
-	return func(s *GovernanceService) {
-		s.platformGateway = normalizeGatewayClient(client)
-	}
-}
-
 func WithGovernanceMailer(sender mailer.Sender, appPublicURL string) GovernanceOption {
 	return func(s *GovernanceService) {
 		s.mailSender = sender
@@ -66,17 +60,17 @@ func WithGovernanceMailer(sender mailer.Sender, appPublicURL string) GovernanceO
 }
 
 type GovernanceService struct {
-	db               *sqlx.DB
-	authRepo         *postgres.AuthRepository
-	box              *secretbox.Box
-	platformGateway  GatewayClient
-	gatewayBuilder   func(serverKey string, isProduction bool) GatewayClient
-	mailSender       mailer.Sender
-	appPublicURL     string
-	appEnv           string
-	platformEnv      string
-	defaultStoreProd bool
-	nowFunc          func() time.Time
+	platformCredentials platformCredentials
+	db                  *sqlx.DB
+	authRepo            *postgres.AuthRepository
+	box                 *secretbox.Box
+	gatewayBuilder      func(serverKey string, isProduction bool) GatewayClient
+	mailSender          mailer.Sender
+	appPublicURL        string
+	appEnv              string
+	platformEnv         string
+	defaultStoreProd    bool
+	nowFunc             func() time.Time
 }
 
 func NewGovernanceService(db *sqlx.DB, cfg *config.Config, opts ...GovernanceOption) *GovernanceService {
@@ -85,7 +79,6 @@ func NewGovernanceService(db *sqlx.DB, cfg *config.Config, opts ...GovernanceOpt
 	platformEnv := "sandbox"
 	appPublicURL := ""
 	var defaultStoreProd bool
-	var platformGW GatewayClient
 
 	if cfg != nil {
 		if cfg.AppEnv != "" {
@@ -97,22 +90,14 @@ func NewGovernanceService(db *sqlx.DB, cfg *config.Config, opts ...GovernanceOpt
 		if cfg.PlatformMidtransIsProduction {
 			platformEnv = "production"
 		}
-		if strings.TrimSpace(cfg.PlatformMidtransServerKey) != "" {
-			mc := midtrans.NewClientWithKey(cfg.PlatformMidtransServerKey, cfg.PlatformMidtransIsProduction)
-			if strings.HasPrefix(strings.ToLower(appPublicURL), "https://") {
-				mc = mc.WithDefaultNotificationURL(appPublicURL + "/api/v1/payments/midtrans/webhook")
-			}
-			platformGW = mc
-		}
 	}
 
 	box, _ := secretbox.NewDevFallback(rawEncKey, appEnv)
 
 	svc := &GovernanceService{
-		db:              db,
-		authRepo:        postgres.NewAuthRepository(),
-		box:             box,
-		platformGateway: normalizeGatewayClient(platformGW),
+		db:       db,
+		authRepo: postgres.NewAuthRepository(),
+		box:      box,
 		gatewayBuilder: func(serverKey string, isProduction bool) GatewayClient {
 			return midtrans.NewClientWithKey(serverKey, isProduction)
 		},
@@ -121,6 +106,10 @@ func NewGovernanceService(db *sqlx.DB, cfg *config.Config, opts ...GovernanceOpt
 		platformEnv:      platformEnv,
 		defaultStoreProd: defaultStoreProd,
 		nowFunc:          time.Now,
+	}
+	if cfg != nil {
+		svc.platformCredentials = platformCredentials{ServerKey: cfg.PlatformMidtransServerKey,
+			SignatureSecretKey: cfg.PlatformMidtransSignatureSecretKey, IsProduction: cfg.PlatformMidtransIsProduction}
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -649,17 +638,22 @@ func (s *GovernanceService) UpsertStoreKYBProfile(ctx context.Context, actor *Au
 }
 
 type PaymentCredentialInput struct {
-	Environment               string `json:"environment"`
-	MerchantID                string `json:"merchant_id"`
-	ClientKey                 string `json:"client_key"`
-	ServerKey                 string `json:"server_key"`
-	IsEnabled                 bool   `json:"is_enabled"`
-	FallbackStaticQRISEnabled *bool  `json:"fallback_static_qris_enabled"`
-	VerifyLive                bool   `json:"verify_live"`
+	Environment               string  `json:"environment"`
+	MerchantID                string  `json:"merchant_id"`
+	ClientKey                 string  `json:"client_key"`
+	ServerKey                 string  `json:"server_key"`
+	SignatureSecretKey        *string `json:"signature_secret_key"`
+	IsEnabled                 bool    `json:"is_enabled"`
+	FallbackStaticQRISEnabled *bool   `json:"fallback_static_qris_enabled"`
+	VerifyLive                bool    `json:"verify_live"`
 }
 
 func midtransServerKeyAAD(storeID uuid.UUID) string {
 	return fmt.Sprintf("store:%s:midtrans_server_key", storeID.String())
+}
+
+func midtransSignatureSecretKeyAAD(storeID uuid.UUID) string {
+	return fmt.Sprintf("store:%s:midtrans_signature_secret_key", storeID.String())
 }
 
 func smtpPasswordAAD(storeID uuid.UUID) string {
@@ -680,7 +674,7 @@ func (s *GovernanceService) GetStorePaymentCredential(ctx context.Context, actor
 		qErr := tx.GetContext(ctx, &cred, `
 			SELECT store_id, provider, environment, merchant_id, client_key, server_key_masked,
 			       key_version, validation_status, is_enabled, fallback_static_qris_enabled,
-			       last_verified_at, updated_by_user_id, updated_at
+			       last_verified_at, connection_verified_at, webhook_verified_at, updated_by_user_id, updated_at
 			FROM store_payment_credentials
 			WHERE store_id = $1
 		`, storeID)
@@ -724,23 +718,27 @@ func (s *GovernanceService) UpsertStorePaymentCredential(ctx context.Context, ac
 	merchantID := f.text("merchant_id", in.MerchantID, 4, 64)
 	clientKey := f.text("client_key", in.ClientKey, 12, 128)
 	serverKey := strings.TrimSpace(in.ServerKey)
+	var signatureSecret string
+	if in.SignatureSecretKey != nil {
+		signatureSecret = f.text("signature_secret_key", *in.SignatureSecretKey, 1, 512)
+	}
 
 	storeID := actor.Staff.Store.ID
 	userID := actor.Staff.UserID
 
 	var existingCiphertext []byte
 	var existingMasked string
-	var existingLastVerified *time.Time
+	var existingVersion int16
 	hasNewServerKey := serverKey != ""
 	if !hasNewServerKey {
 		err := database.WithTenantTx(ctx, s.db, storeID, func(tx *sqlx.Tx) error {
 			var row struct {
-				Ciphertext     []byte     `db:"server_key_ciphertext"`
-				Masked         string     `db:"server_key_masked"`
-				LastVerifiedAt *time.Time `db:"last_verified_at"`
+				Ciphertext []byte `db:"server_key_ciphertext"`
+				Masked     string `db:"server_key_masked"`
+				KeyVersion int16  `db:"key_version"`
 			}
 			qErr := tx.GetContext(ctx, &row, `
-				SELECT server_key_ciphertext, server_key_masked, last_verified_at
+				SELECT server_key_ciphertext, server_key_masked, key_version
 				FROM store_payment_credentials
 				WHERE store_id = $1
 			`, storeID)
@@ -752,7 +750,7 @@ func (s *GovernanceService) UpsertStorePaymentCredential(ctx context.Context, ac
 			}
 			existingCiphertext = row.Ciphertext
 			existingMasked = row.Masked
-			existingLastVerified = row.LastVerifiedAt
+			existingVersion = row.KeyVersion
 			return nil
 		})
 		if err != nil {
@@ -820,11 +818,19 @@ func (s *GovernanceService) UpsertStorePaymentCredential(ctx context.Context, ac
 				return nil, ErrBYOKLiveAuthFailed
 			}
 			// A 404 from Midtrans CheckTransaction proves HTTP Basic Auth with ServerKey succeeded!
-			if !strings.Contains(msg, "status 404") && !strings.Contains(msg, "404") {
+			if !strings.HasPrefix(msg, "midtrans status lookup failed (status 404):") {
 				return nil, fmt.Errorf("failed to verify Midtrans key against Core API: %w", probeErr)
 			}
-		} else if resp != nil && resp.StatusCode == "401" {
-			return nil, ErrBYOKLiveAuthFailed
+		} else {
+			if resp == nil {
+				return nil, errors.New("empty response from Midtrans credential probe")
+			}
+			if resp.StatusCode == "401" || resp.StatusCode == "403" {
+				return nil, ErrBYOKLiveAuthFailed
+			}
+			if resp.StatusCode != "200" && resp.StatusCode != "404" {
+				return nil, errors.New("unexpected status from Midtrans credential probe")
+			}
 		}
 	}
 
@@ -838,14 +844,22 @@ func (s *GovernanceService) UpsertStorePaymentCredential(ctx context.Context, ac
 		}
 		masked = secretbox.MaskSecret(serverKey)
 	}
+	var signatureCiphertext []byte
+	if in.SignatureSecretKey != nil {
+		var sealErr error
+		signatureCiphertext, sealErr = s.box.Seal(signatureSecret, midtransSignatureSecretKeyAAD(storeID))
+		if sealErr != nil {
+			return nil, sealErr
+		}
+	}
 	fallbackStatic := true
 	if in.FallbackStaticQRISEnabled != nil {
 		fallbackStatic = *in.FallbackStaticQRISEnabled
 	}
 	now := s.nowFunc().UTC()
-	lastVerifiedAt := &now
-	if !hasNewServerKey && !in.VerifyLive && existingLastVerified != nil {
-		lastVerifiedAt = existingLastVerified
+	var connectionVerifiedAt *time.Time
+	if in.VerifyLive {
+		connectionVerifiedAt = &now
 	}
 
 	var out domain.StorePaymentCredential
@@ -853,32 +867,60 @@ func (s *GovernanceService) UpsertStorePaymentCredential(ctx context.Context, ac
 		err := tx.GetContext(ctx, &out, `
 			INSERT INTO store_payment_credentials (
 				store_id, provider, environment, merchant_id, client_key,
-				server_key_ciphertext, server_key_masked, key_version,
+				server_key_ciphertext, server_key_masked, key_version, signature_secret_key_ciphertext,
 				validation_status, is_enabled, fallback_static_qris_enabled,
-				last_verified_at, updated_by_user_id, updated_at
+				last_verified_at, updated_by_user_id, updated_at, connection_verified_at
 			) VALUES (
 				$1, 'midtrans', $2, $3, $4,
-				$5, $6, 1,
+				$5, $6, 1, $14,
 				$7, $8, $9,
-				$10, $11, $12
+				$10, $11, $12, $10
 			)
 			ON CONFLICT (store_id) DO UPDATE SET
 				environment = EXCLUDED.environment,
 				merchant_id = EXCLUDED.merchant_id,
 				client_key = EXCLUDED.client_key,
 				server_key_ciphertext = EXCLUDED.server_key_ciphertext,
+				signature_secret_key_ciphertext = COALESCE(EXCLUDED.signature_secret_key_ciphertext, store_payment_credentials.signature_secret_key_ciphertext),
 				server_key_masked = EXCLUDED.server_key_masked,
-				key_version = CASE WHEN $13 THEN store_payment_credentials.key_version + 1 ELSE store_payment_credentials.key_version END,
+				key_version = CASE WHEN $13 OR $14 IS NOT NULL OR
+					(store_payment_credentials.merchant_id, store_payment_credentials.environment, store_payment_credentials.client_key)
+					IS DISTINCT FROM (EXCLUDED.merchant_id, EXCLUDED.environment, EXCLUDED.client_key)
+					THEN store_payment_credentials.key_version + 1 ELSE store_payment_credentials.key_version END,
 				validation_status = EXCLUDED.validation_status,
 				is_enabled = EXCLUDED.is_enabled,
 				fallback_static_qris_enabled = EXCLUDED.fallback_static_qris_enabled,
 				last_verified_at = EXCLUDED.last_verified_at,
+				connection_verified_at = CASE WHEN $13 OR
+					(store_payment_credentials.merchant_id, store_payment_credentials.environment)
+					IS DISTINCT FROM (EXCLUDED.merchant_id, EXCLUDED.environment)
+					THEN EXCLUDED.connection_verified_at
+					ELSE COALESCE(EXCLUDED.connection_verified_at, store_payment_credentials.connection_verified_at) END,
+				webhook_verified_at = CASE WHEN $13 OR $14 IS NOT NULL OR
+					(store_payment_credentials.merchant_id, store_payment_credentials.environment)
+					IS DISTINCT FROM (EXCLUDED.merchant_id, EXCLUDED.environment)
+					THEN NULL ELSE store_payment_credentials.webhook_verified_at END,
 				updated_by_user_id = EXCLUDED.updated_by_user_id,
 				updated_at = EXCLUDED.updated_at
+			WHERE ($13 OR (store_payment_credentials.key_version = $15
+			       AND store_payment_credentials.merchant_id = EXCLUDED.merchant_id
+			       AND store_payment_credentials.environment = EXCLUDED.environment))
+			  AND (store_payment_credentials.signature_secret_key_ciphertext IS NULL
+			   OR EXCLUDED.signature_secret_key_ciphertext IS NOT NULL
+			   OR (store_payment_credentials.merchant_id = EXCLUDED.merchant_id
+			       AND store_payment_credentials.environment = EXCLUDED.environment))
 			RETURNING store_id, provider, environment, merchant_id, client_key, server_key_masked,
 			          key_version, validation_status, is_enabled, fallback_static_qris_enabled,
-			          last_verified_at, updated_by_user_id, updated_at
-		`, storeID, env, merchantID, clientKey, ciphertext, masked, validationStatus, in.IsEnabled, fallbackStatic, lastVerifiedAt, userID, now, hasNewServerKey)
+			          last_verified_at, connection_verified_at, webhook_verified_at, updated_by_user_id, updated_at
+		`, storeID, env, merchantID, clientKey, ciphertext, masked, validationStatus, in.IsEnabled, fallbackStatic, connectionVerifiedAt, userID, now, hasNewServerKey, signatureCiphertext, existingVersion)
+		if errors.Is(err, sql.ErrNoRows) {
+			if !hasNewServerKey {
+				f.add("server_key", "isi Server Key setelah mengganti merchant atau environment. Jika pengaturan baru berubah, muat ulang terlebih dahulu")
+				return f.err()
+			}
+			f.add("signature_secret_key", "wajib diisi saat mengganti merchant atau environment yang memiliki secret")
+			return f.err()
+		}
 		if err != nil {
 			return err
 		}
@@ -921,11 +963,12 @@ func (s *GovernanceService) ResolveStoreGatewayClientTx(ctx context.Context, tx 
 	}
 	var row struct {
 		Slug                string `db:"slug"`
+		MerchantID          string `db:"merchant_id"`
 		Environment         string `db:"environment"`
 		ServerKeyCiphertext []byte `db:"server_key_ciphertext"`
 	}
 	err := tx.GetContext(ctx, &row, `
-		SELECT s.slug, spc.environment, spc.server_key_ciphertext
+		SELECT s.slug, spc.environment, spc.merchant_id, spc.server_key_ciphertext
 		FROM store_payment_credentials spc
 		JOIN stores s ON s.id = spc.store_id
 		WHERE spc.store_id = $1 AND spc.is_enabled = true AND spc.validation_status = 'valid'
@@ -941,14 +984,18 @@ func (s *GovernanceService) ResolveStoreGatewayClientTx(ctx context.Context, tx 
 		return nil, fmt.Errorf("failed to decrypt store BYOK Midtrans credential: %w", err)
 	}
 	gw := s.gatewayBuilder(plainKey, row.Environment == "production")
-	if mc, ok := gw.(*midtrans.Client); ok && strings.HasPrefix(strings.ToLower(s.appPublicURL), "https://") && row.Slug != "" {
-		gw = mc.WithDefaultNotificationURL(s.appPublicURL + "/api/v1/payments/midtrans/webhook/" + row.Slug)
+	if mc, ok := gw.(*midtrans.Client); ok {
+		mc = mc.WithMerchantIdentity("byok", row.MerchantID)
+		if strings.HasPrefix(strings.ToLower(s.appPublicURL), "https://") && row.Slug != "" {
+			mc = mc.WithDefaultNotificationURL(s.appPublicURL + "/api/v1/payments/midtrans/webhook/" + row.Slug)
+		}
+		gw = mc
 	}
 	return gw, nil
 }
 
-// VerifyTenantWebhookSignature resolves the store by slug via resolve_store_for_login, decrypts
-// the tenant's BYOK Midtrans Server Key inside WithTenantTx, and verifies the SHA-512 signature.
+// VerifyTenantWebhookSignature returns the tenant and merchant authenticated by a BYOK callback.
+// An invalid signature returns a zero identity without a service error.
 func (s *GovernanceService) VerifyTenantWebhookSignature(
 	ctx context.Context,
 	storeSlug string,
@@ -956,29 +1003,32 @@ func (s *GovernanceService) VerifyTenantWebhookSignature(
 	statusCode string,
 	grossAmount string,
 	incomingSignature string,
-) (uuid.UUID, bool, error) {
+) (VerifiedByokWebhook, error) {
 	if s == nil || s.box == nil {
-		return uuid.Nil, false, ErrBYOKEncryptionUnavailable
+		return VerifiedByokWebhook{}, ErrBYOKEncryptionUnavailable
 	}
 	storeID, isActive, err := s.authRepo.ResolveStoreForLogin(ctx, s.db, strings.ToLower(strings.TrimSpace(storeSlug)))
 	if err != nil {
 		if errors.Is(err, postgres.ErrStoreNotFound) {
-			return uuid.Nil, false, ErrGovernanceNotFound
+			return VerifiedByokWebhook{}, ErrGovernanceNotFound
 		}
-		return uuid.Nil, false, err
+		return VerifiedByokWebhook{}, err
 	}
 	if !isActive {
-		return uuid.Nil, false, ErrGovernanceNotFound
+		return VerifiedByokWebhook{}, ErrGovernanceNotFound
 	}
 
-	var verified bool
+	var identity VerifiedByokWebhook
 	err = database.WithTenantTx(ctx, s.db, storeID, func(tx *sqlx.Tx) error {
 		var row struct {
-			Environment         string `db:"environment"`
-			ServerKeyCiphertext []byte `db:"server_key_ciphertext"`
+			Environment               string `db:"environment"`
+			MerchantID                string `db:"merchant_id"`
+			SignatureSecretCiphertext []byte `db:"signature_secret_key_ciphertext"`
+			ServerKeyCiphertext       []byte `db:"server_key_ciphertext"`
+			KeyVersion                int16  `db:"key_version"`
 		}
 		if err := tx.GetContext(ctx, &row, `
-			SELECT environment, server_key_ciphertext
+			SELECT environment, merchant_id, server_key_ciphertext, signature_secret_key_ciphertext, key_version
 			FROM store_payment_credentials
 			WHERE store_id = $1 AND is_enabled = true AND validation_status = 'valid'
 		`, storeID); err != nil {
@@ -987,18 +1037,25 @@ func (s *GovernanceService) VerifyTenantWebhookSignature(
 			}
 			return err
 		}
-		plainKey, err := s.box.Open(row.ServerKeyCiphertext, midtransServerKeyAAD(storeID))
+		client := midtrans.NewClientWithKey("", row.Environment == "production")
+		explicitSecret := len(row.SignatureSecretCiphertext) > 0
+		ciphertext, aad := row.ServerKeyCiphertext, midtransServerKeyAAD(storeID)
+		if explicitSecret {
+			ciphertext, aad = row.SignatureSecretCiphertext, midtransSignatureSecretKeyAAD(storeID)
+		}
+		plainKey, err := s.box.Open(ciphertext, aad)
 		if err != nil {
 			return err
 		}
-		verified = midtrans.NewClientWithKey(plainKey, row.Environment == "production").
-			VerifySignature(orderID, statusCode, grossAmount, incomingSignature)
+		if client.WithSignatureSecretKey(plainKey).VerifySignature(orderID, statusCode, grossAmount, incomingSignature) {
+			identity = VerifiedByokWebhook{StoreID: storeID, MerchantID: row.MerchantID, Environment: row.Environment, KeyVersion: row.KeyVersion, RequiresSnapshot: explicitSecret}
+		}
 		return nil
 	})
 	if err != nil {
-		return uuid.Nil, false, err
+		return VerifiedByokWebhook{}, err
 	}
-	return storeID, verified, nil
+	return identity, nil
 }
 
 type StoreCMSConfigInput struct {
@@ -1710,15 +1767,21 @@ func (s *GovernanceService) CreatePlatformSubscriptionInvoice(ctx context.Contex
 		UpdatedAt:           now,
 	}
 
+	snapshot, err := s.sealPlatformCredentials(inv)
+	if err != nil {
+		return nil, err
+	}
+	inv.GatewayCredentialsCiphertext = snapshot
+
 	// Phase 1: Persist platform invoice inside tenant RLS transaction.
 	if err := database.WithTenantTx(ctx, s.db, storeID, func(tx *sqlx.Tx) error {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO platform_invoices (
 				id, store_id, invoice_number, plan_code, billing_cycle, amount_idr,
-				status, provider_environment, provider_order_id, due_at, created_at, updated_at
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
+				status, provider_environment, provider_order_id, due_at, created_at, updated_at, gateway_credentials_ciphertext
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12)
 		`, inv.ID, inv.StoreID, inv.InvoiceNumber, inv.PlanCode, inv.BillingCycle, inv.AmountIDR,
-			inv.Status, inv.ProviderEnvironment, providerOrderID, inv.DueAt, now); err != nil {
+			inv.Status, inv.ProviderEnvironment, providerOrderID, inv.DueAt, now, snapshot); err != nil {
 			return err
 		}
 		return s.writeGovernanceAuditTx(ctx, tx, storeID, &userID, "tenant_owner", "PLATFORM_INVOICE_CREATED",
@@ -1738,10 +1801,14 @@ func (s *GovernanceService) CreatePlatformSubscriptionInvoice(ctx context.Contex
 // the Idempotency-Key, so a retry after a lost response returns the original charge instead of a
 // second one. Failures are logged (order id and error only) and leave the invoice without a QR.
 func (s *GovernanceService) chargePlatformInvoice(ctx context.Context, inv *domain.PlatformInvoice) {
-	if s.platformGateway == nil || inv.ProviderOrderID == nil {
+	if inv.ProviderOrderID == nil {
 		return
 	}
-	resp, err := s.platformGateway.ChargeCoreAPI(ctx, midtrans.ChargeRequest{
+	gateway, err := s.platformGatewayForInvoice(inv)
+	if err != nil {
+		return
+	}
+	resp, err := gateway.ChargeCoreAPI(ctx, midtrans.ChargeRequest{
 		OrderID:        *inv.ProviderOrderID,
 		Amount:         inv.AmountIDR,
 		Method:         domain.PaymentMethodQRIS,
@@ -1778,7 +1845,7 @@ func (s *GovernanceService) SyncPlatformInvoice(ctx context.Context, actor *Auth
 		err := database.WithTenantTx(ctx, s.db, actor.Staff.Store.ID, func(tx *sqlx.Tx) error {
 			return tx.GetContext(ctx, &inv, `
 				SELECT id, store_id, invoice_number, plan_code, billing_cycle, amount_idr,
-				       status, provider_environment, provider_order_id, provider_qr_string,
+				       status, provider_environment, provider_order_id, provider_qr_string, gateway_credentials_ciphertext,
 				       provider_va_number, paid_at, due_at, created_at, updated_at
 				FROM platform_invoices WHERE store_id = $1 AND id = $2
 			`, actor.Staff.Store.ID, id)
@@ -1792,14 +1859,18 @@ func (s *GovernanceService) SyncPlatformInvoice(ctx context.Context, actor *Auth
 	if err != nil {
 		return nil, err
 	}
-	if inv.Status != domain.PlatformInvoicePending || s.platformGateway == nil || inv.ProviderOrderID == nil {
+	if inv.Status != domain.PlatformInvoicePending || inv.ProviderOrderID == nil {
 		return inv, nil
+	}
+	gateway, err := s.platformGatewayForInvoice(inv)
+	if err != nil {
+		return nil, err
 	}
 	if inv.ProviderQRString == "" {
 		s.chargePlatformInvoice(ctx, inv)
 		return inv, nil
 	}
-	st, err := s.platformGateway.CheckTransaction(ctx, *inv.ProviderOrderID)
+	st, err := gateway.CheckTransaction(ctx, *inv.ProviderOrderID)
 	if err != nil || st == nil {
 		log.Printf("[PLATFORM INVOICE] store_id=%s order_id=%s status check failed: %v", inv.StoreID, *inv.ProviderOrderID, err)
 		return inv, nil
@@ -2186,9 +2257,12 @@ func (s *GovernanceService) executeClearanceTx(ctx context.Context, tx *sqlx.Tx,
 	_, _ = tx.ExecContext(ctx, `
 		UPDATE store_payment_credentials
 		SET server_key_ciphertext = $2,
+		    signature_secret_key_ciphertext = NULL,
 		    server_key_masked = 'REVOKED',
 		    client_key = 'REVOKED',
 		    validation_status = 'unverified',
+		    connection_verified_at = NULL,
+		    webhook_verified_at = NULL,
 		    is_enabled = false,
 		    updated_at = $3
 		WHERE store_id = $1

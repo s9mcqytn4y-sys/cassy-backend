@@ -15,21 +15,17 @@ import (
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/config"
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/handler"
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/pkg/midtrans"
-	"github.com/s9mcqytn4y-sys/cassy-backend/internal/realtime"
 )
 
 func setupTestWebhookRouter(serverKey string) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	hub := realtime.NewHub([]string{"http://localhost:3000"})
-	go hub.Run()
-
 	cfg := &config.Config{
 		MidtransServerKey:    serverKey,
 		MidtransIsProduction: false,
 	}
 	client := midtrans.NewClient(cfg)
-	webhookHandler := handler.NewMidtransHandler(client, hub)
+	webhookHandler := handler.NewMidtransHandler(client, nil)
 
 	r.POST("/api/v1/payments/midtrans/webhook", webhookHandler.HandleWebhook)
 	return r

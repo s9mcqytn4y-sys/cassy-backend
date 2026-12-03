@@ -76,6 +76,7 @@ func TestVoidRefundStockOverrideIntegration(t *testing.T) {
 	r.GET("/pos/drawers", ah.RequireStaff(), sh.ListDrawers)
 	r.POST("/pos/shifts", ah.RequireStaff(), sh.OpenShift)
 	r.POST("/pos/shifts/:id/close", ah.RequireStaff(), sh.CloseShift)
+	r.POST("/pos/shifts/:id/force-close", ah.RequireStaff(), sh.ForceCloseShift)
 
 	// Orders & Payments
 	r.POST("/pos/orders", ah.RequireStaff(), pos.CreateOrder)
@@ -440,6 +441,29 @@ func TestVoidRefundStockOverrideIntegration(t *testing.T) {
 	// Scenario 6: Non-cash refund paid back in cash from the drawer (RF1-c)
 	// =========================================================================
 	t.Run("EDC refund paid back in cash from the drawer", func(t *testing.T) {
+		drawerID := createDrawer("Laci Refund EDC " + uuid.NewString()[:6])
+		opened := call(http.MethodPost, "/pos/shifts", cashierResp.AccessToken, map[string]any{
+			"drawer_id":     drawerID.String(),
+			"opening_float": 200000,
+		})
+		if opened.Code != http.StatusCreated {
+			t.Fatalf("failed to open shift for EDC refund: %d: %s", opened.Code, opened.Body.String())
+		}
+		var shift struct {
+			Shift domain.Shift `json:"shift"`
+		}
+		if err := json.Unmarshal(opened.Body.Bytes(), &shift); err != nil || shift.Shift.ID == uuid.Nil {
+			t.Fatalf("invalid shift response: %v", err)
+		}
+		t.Cleanup(func() {
+			closed := call(http.MethodPost, fmt.Sprintf("/pos/shifts/%s/force-close", shift.Shift.ID), ownerResp.AccessToken, map[string]string{
+				"reason": "Akhir pengujian refund EDC",
+			})
+			if closed.Code != http.StatusOK {
+				t.Errorf("failed to close EDC test shift: %d: %s", closed.Code, closed.Body.String())
+			}
+		})
+
 		orderID, _ := createTestOrder(1)
 		payRes := call("POST", fmt.Sprintf("/pos/orders/%s/payments", orderID), cashierResp.AccessToken, map[string]any{
 			"idempotency_key":    "pay-edc-" + uuid.New().String(),

@@ -3,9 +3,11 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
+	"github.com/s9mcqytn4y-sys/cassy-backend/internal/domain"
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/pkg/database"
 )
 
@@ -39,16 +41,37 @@ func resolveStoreGateway(ctx context.Context, db *sqlx.DB, storeID uuid.UUID, re
 	return chooseGateway(tenant, platform, tenantRequired)
 }
 
-func (s *PaymentService) gatewayForStore(ctx context.Context, storeID uuid.UUID) (GatewayClient, error) {
-	return resolveStoreGateway(ctx, s.db, storeID, s.storeGatewayResolver, s.midtransClient, s.tenantGatewayRequired)
-}
-
 // SetGatewayResolver sends refunds through each store's own Midtrans account.
-func (s *OperationalService) SetGatewayResolver(resolver StoreGatewayResolver, tenantRequired bool) {
+func (s *OperationalService) SetGatewayResolver(resolver StoreGatewayResolver) {
 	s.gatewayResolver = resolver
-	s.tenantGatewayRequired = tenantRequired
 }
 
-func (s *OperationalService) gatewayForStore(ctx context.Context, storeID uuid.UUID) (GatewayClient, error) {
-	return resolveStoreGateway(ctx, s.db, storeID, s.gatewayResolver, s.gateway, s.tenantGatewayRequired)
+type identifiedGateway interface {
+	MerchantIdentity() (string, string, string)
+}
+
+// gatewayForPayment resolves only credentials that agree with the immutable payment snapshot.
+func gatewayForPayment(ctx context.Context, db *sqlx.DB, storeID uuid.UUID, resolver StoreGatewayResolver, fallback GatewayClient, payment domain.Payment) (GatewayClient, error) {
+	var gateway GatewayClient
+	switch payment.GatewayCredentialKind {
+	case "default":
+		gateway = normalizeGatewayClient(fallback)
+	case "byok":
+		var err error
+		gateway, err = resolveStoreGateway(ctx, db, storeID, resolver, nil, true)
+		if err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("%w: payment has no verified gateway identity", ErrPaymentReconciliation)
+	}
+	client, ok := gateway.(identifiedGateway)
+	if !ok {
+		return nil, ErrNoStoreGateway
+	}
+	kind, merchant, environment := client.MerchantIdentity()
+	if kind != payment.GatewayCredentialKind || merchant != payment.GatewayMerchantID || environment != payment.GatewayEnvironment {
+		return nil, fmt.Errorf("%w: original payment gateway is unavailable", ErrPaymentReconciliation)
+	}
+	return gateway, nil
 }

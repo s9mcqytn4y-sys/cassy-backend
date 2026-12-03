@@ -6603,7 +6603,7 @@ paths:
       summary: Midtrans HTTP Notification Webhook
       description: |
         Status in Roadmap - Implemented & Tested (Phase 01 Sub-task 04).
-        Verifies `SHA512(order_id + status_code + gross_amount + server_key)`, validates `IDR` currency and whole-integer `gross_amount`, resolves tenant context via `resolve_payment_webhook_context`, and durably commits the notification inbox, payment status, split, order state, stock reservation, and outbox event in one tenant-scoped PostgreSQL 18 transaction.
+        Routes a classified platform invoice only to the platform verifier and processor, and a default-store payment only to the default verifier and processor. Signature verification uses the configured Signature Secret Key, with Server Key fallback for legacy configuration, validates `IDR` currency and whole-integer `gross_amount`, resolves tenant context via `resolve_payment_webhook_context`, and durably commits the notification inbox, payment status, split, order state, stock reservation, and outbox event in one tenant-scoped PostgreSQL 18 transaction.
       requestBody:
         required: true
         content:
@@ -7599,6 +7599,7 @@ paths:
       tags: [SaaS Governance]
       operationId: getStorePaymentCredentials
       summary: Get masked BYOK Midtrans configuration for the store (owner)
+      description: Optional connection_verified_at records an authenticated Core API credential probe. Optional webhook_verified_at records a newly accepted signed tenant callback for a matching BYOK payment. Absent fields mean the current credentials have no evidence for that step.
       x-implementation-status: implemented
       security:
         - BearerStaffJWT: []
@@ -7608,7 +7609,38 @@ paths:
     put:
       tags: [SaaS Governance]
       operationId: upsertStorePaymentCredentials
-      summary: Seal BYOK Midtrans Server Key with AES-256-GCM bound to store_id AAD (owner)
+      summary: Store encrypted BYOK Midtrans credentials (owner)
+      description: An explicit signature secret is used for tenant callbacks only when the payment carries a matching BYOK merchant and environment snapshot. Reconcile unresolved legacy attempts before enabling a separate secret.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [environment, merchant_id, client_key]
+              properties:
+                environment:
+                  type: string
+                  enum: [sandbox, production]
+                merchant_id:
+                  type: string
+                client_key:
+                  type: string
+                server_key:
+                  type: string
+                  writeOnly: true
+                signature_secret_key:
+                  type: string
+                  minLength: 1
+                  maxLength: 512
+                  writeOnly: true
+                  description: Omit to keep the stored value. An empty value is rejected. Required when changing merchant or environment if a secret is already stored.
+                is_enabled:
+                  type: boolean
+                fallback_static_qris_enabled:
+                  type: boolean
+                verify_live:
+                  type: boolean
       x-implementation-status: implemented
       security:
         - BearerStaffJWT: []
@@ -10747,7 +10779,7 @@ components:
           example: "200"
         signature_key:
           type: string
-          description: Lowercase hex SHA-512 of `order_id + status_code + gross_amount + server_key`
+          description: Lowercase hex SHA-512 over order ID, status code, gross amount, and the applicable webhook verification key
         payment_type:
           type: string
           example: qris

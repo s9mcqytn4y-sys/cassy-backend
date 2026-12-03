@@ -12,13 +12,13 @@ RUN go mod download
 COPY . .
 
 # Compile API server binary statically
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -p 2 \
     -trimpath \
     -ldflags="-w -s -extldflags '-static'" \
     -o /build/cassy-api ./cmd/api
 
 # Compile Migration CLI binary statically
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -p 2 \
     -trimpath \
     -ldflags="-w -s -extldflags '-static'" \
     -o /build/cassy-migrate ./cmd/migrate

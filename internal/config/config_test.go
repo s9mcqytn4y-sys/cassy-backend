@@ -103,6 +103,15 @@ func TestValidateConfigProductionFailClosed(t *testing.T) {
 	cfg.EmailFromEmail, cfg.SMTPTLSMode, cfg.AppPublicURL = "noreply@mycaffe.com", "implicit", "https://pos.mycaffe.com"
 	cfg.MidtransServerKey = "Mid-server-production-valid-key-999"
 	cfg.AllowedOrigins = []string{"https://app.mycaffe.com", "https://pos.mycaffe.com"}
+	if err := config.ValidateConfig(cfg); err == nil || !strings.Contains(err.Error(), "PLATFORM_MIDTRANS_IS_PRODUCTION") {
+		t.Fatalf("expected disabled live platform mode to be rejected, got %v", err)
+	}
+	cfg.PlatformMidtransIsProduction = true
+	cfg.PlatformMidtransServerKey = "SB-Mid-server-fixture"
+	if err := config.ValidateConfig(cfg); err == nil || !strings.Contains(err.Error(), "PLATFORM_MIDTRANS_SERVER_KEY") {
+		t.Fatalf("expected sandbox platform key to be rejected, got %v", err)
+	}
+	cfg.PlatformMidtransServerKey = "Mid-server-platform-fixture"
 	if err := config.ValidateConfig(cfg); err != nil {
 		t.Errorf("expected valid production config to pass, got error: %v", err)
 	}

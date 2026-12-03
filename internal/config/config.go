@@ -78,11 +78,12 @@ type Config struct {
 	DBConnMaxIdleTime time.Duration
 
 	// Midtrans Core API (Default Store / Tenant Fallback)
-	MidtransMerchantID   string
-	MidtransServerKey    string
-	MidtransClientKey    string
-	MidtransIsProduction bool
-	MidtransQRISAcquirer string
+	MidtransMerchantID         string
+	MidtransServerKey          string
+	MidtransSignatureSecretKey string
+	MidtransClientKey          string
+	MidtransIsProduction       bool
+	MidtransQRISAcquirer       string
 	// MidtransAPIBaseURL points every Midtrans call at a stub (Docker test stack). Refused in production
 	// and with production Midtrans keys; empty means the SDK's real endpoints.
 	MidtransAPIBaseURL string
@@ -93,9 +94,10 @@ type Config struct {
 	// PlatformAdminAPIKey guards /api/v1/platform/* Superadmin endpoints (fails closed 503 if empty).
 	PlatformAdminAPIKey string
 	// PlatformMidtrans* powers Lane 1 (AzureDevID SaaS Subscription Invoices), isolated from tenant F&B funds.
-	PlatformMidtransServerKey    string
-	PlatformMidtransClientKey    string
-	PlatformMidtransIsProduction bool
+	PlatformMidtransServerKey          string
+	PlatformMidtransSignatureSecretKey string
+	PlatformMidtransClientKey          string
+	PlatformMidtransIsProduction       bool
 
 	// Cloudflare R2 / Storage
 	StorageDriver       string
@@ -197,6 +199,9 @@ func LoadConfig() (*Config, error) {
 	}
 
 	cfg := &Config{
+		MidtransSignatureSecretKey:         getEnv("MIDTRANS_SIGNATURE_SECRET_KEY", ""),
+		PlatformMidtransSignatureSecretKey: getEnv("PLATFORM_MIDTRANS_SIGNATURE_SECRET_KEY", ""),
+
 		AppEnv:                       appEnv,
 		Port:                         getEnv("PORT", "8080"),
 		MetricsAddr:                  getEnv("METRICS_ADDR", "127.0.0.1:9091"),
@@ -404,6 +409,13 @@ func ValidateConfig(cfg *Config) error {
 		}
 		if cfg.MidtransMerchantID != "" && containsPlaceholderPattern(cfg.MidtransMerchantID) {
 			return errors.New("[SECURITY FAIL-CLOSED] production cannot run with placeholder MIDTRANS_MERCHANT_ID")
+		}
+		if !cfg.PlatformMidtransIsProduction {
+			return errors.New("[SECURITY FAIL-CLOSED] production requires PLATFORM_MIDTRANS_IS_PRODUCTION=true")
+		}
+		platformKey := cfg.PlatformMidtransServerKey
+		if platformKey == "" || strings.HasPrefix(platformKey, "SB-") || containsPlaceholderPattern(platformKey) {
+			return errors.New("[SECURITY FAIL-CLOSED] production requires a live PLATFORM_MIDTRANS_SERVER_KEY")
 		}
 
 		if len(cfg.AllowedOrigins) == 0 {

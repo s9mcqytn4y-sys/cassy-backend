@@ -42,11 +42,19 @@ func (m *captureMailSender) Send(_ context.Context, msg mailer.Message) error {
 
 type stubGatewayClient struct {
 	label          string
+	merchantID     string
 	chargeCalls    int
 	lastChargeID   string
 	lastChargeAmt  int64
 	qrStringToGive string
 	failCharges    int // the next N charges fail like a gateway outage
+}
+
+func (g *stubGatewayClient) MerchantIdentity() (string, string, string) {
+	if g.merchantID == "" {
+		return "", "", ""
+	}
+	return "byok", g.merchantID, "sandbox"
 }
 
 func (g *stubGatewayClient) ChargeCoreAPI(_ context.Context, input midtrans.ChargeRequest) (*coreapi.ChargeResponse, error) {
@@ -138,6 +146,8 @@ func TestGovernanceIntegration(t *testing.T) {
 	encKey := strings.Repeat("a1", 32)
 	platformAdminKey := strings.Repeat("admin-test-", 4)
 	tenantAServerKey := "SB-Mid-server-" + strings.Repeat("A", 18)
+	const tenantASignatureKey = "fixture-tenant-a-signature"
+	const platformSignatureKey = "fixture-platform-signature"
 	defaultFallbackKey := "SB-Mid-server-" + strings.Repeat("F", 18)
 
 	defaultGateway := &stubGatewayClient{label: "default-fallback"}
@@ -146,24 +156,31 @@ func TestGovernanceIntegration(t *testing.T) {
 	mailCapture := &captureMailSender{}
 
 	cfg := &config.Config{
-		AppEnv:                       "staging",
-		AppPublicURL:                 "https://demo.abbdullaziz.online",
-		CredentialEncryptionKey:      encKey,
-		PlatformAdminAPIKey:          platformAdminKey,
-		MidtransIsProduction:         false,
-		MidtransServerKey:            defaultFallbackKey,
-		PlatformMidtransIsProduction: false,
+		AppEnv:                             "staging",
+		AppPublicURL:                       "https://demo.abbdullaziz.online",
+		CredentialEncryptionKey:            encKey,
+		PlatformAdminAPIKey:                platformAdminKey,
+		MidtransIsProduction:               false,
+		MidtransServerKey:                  defaultFallbackKey,
+		PlatformMidtransServerKey:          "fixture-platform-api",
+		PlatformMidtransSignatureSecretKey: platformSignatureKey,
+		PlatformMidtransIsProduction:       false,
 	}
 
 	govSvc := service.NewGovernanceService(
 		db,
 		cfg,
-		service.WithPlatformGatewayClient(platformBillingGateway),
 		service.WithGovernanceMailer(mailCapture, cfg.AppPublicURL),
 		service.WithGovernanceGatewayBuilder(func(serverKey string, _ bool) service.GatewayClient {
+			if serverKey == "fixture-platform-api" {
+				return platformBillingGateway
+			}
 			gw, ok := byokGatewaysByKey[serverKey]
 			if !ok {
 				gw = &stubGatewayClient{label: "byok-" + serverKey[len(serverKey)-4:]}
+				if serverKey == tenantAServerKey {
+					gw.merchantID = "G111111111"
+				}
 				byokGatewaysByKey[serverKey] = gw
 			}
 			return gw
@@ -188,6 +205,7 @@ func TestGovernanceIntegration(t *testing.T) {
 	ah := handler.NewAuthHandler(authSvc)
 	gh := handler.NewGovernanceHandler(govSvc, platformAdminKey)
 	mh := handler.NewMidtransHandler(midtrans.NewClientWithKey(defaultFallbackKey, false), nil)
+	mh.SetPlatformClient(midtrans.NewClientWithKey("fixture-platform-api", false).WithSignatureSecretKey(platformSignatureKey))
 	mh.SetPaymentService(paymentSvc)
 	mh.SetGovernanceService(govSvc)
 
@@ -453,14 +471,26 @@ func TestGovernanceIntegration(t *testing.T) {
 			"merchant_id":                  "G111111111",
 			"client_key":                   "SB-Mid-client-TenantAClientKey11",
 			"server_key":                   tenantAServerKey,
+			"signature_secret_key":         tenantASignatureKey,
 			"is_enabled":                   true,
 			"fallback_static_qris_enabled": true,
 		})
 		if saveA.Code != http.StatusOK {
 			t.Fatalf("expected 200 saving Store A BYOK credential, got %d: %s", saveA.Code, saveA.Body.String())
 		}
-		if strings.Contains(saveA.Body.String(), tenantAServerKey) {
-			t.Fatalf("SECURITY VIOLATION: plaintext Midtrans server key leaked in response: %s", saveA.Body.String())
+		if strings.Contains(saveA.Body.String(), tenantAServerKey) || strings.Contains(saveA.Body.String(), tenantASignatureKey) {
+			t.Fatal("plaintext Midtrans key leaked in response")
+		}
+		if strings.Contains(saveA.Body.String(), "connection_verified_at") || strings.Contains(saveA.Body.String(), "webhook_verified_at") {
+			t.Fatal("saving alone must not produce API or callback evidence")
+		}
+		verifyA := call("PUT", "/api/v1/store/payment-credentials", ownerA, map[string]any{
+			"environment": "sandbox", "merchant_id": "G111111111", "client_key": "SB-Mid-client-TenantAClientKey11",
+			"is_enabled": true, "verify_live": true,
+		})
+		if verifyA.Code != http.StatusOK || !strings.Contains(verifyA.Body.String(), "connection_verified_at") ||
+			strings.Contains(verifyA.Body.String(), "webhook_verified_at") {
+			t.Fatalf("API probe must record only connection evidence, got %d", verifyA.Code)
 		}
 
 		// Store B must NOT see Store A's BYOK Midtrans credentials
@@ -542,8 +572,7 @@ func TestGovernanceIntegration(t *testing.T) {
 		grossStr := fmt.Sprintf("%d.00", payRes.Payment.Amount)
 		providerOrderID := payRes.Payment.ProviderOrderID
 
-		// 1. Webhook signed with default fallback key MUST be rejected (401) on Store A's BYOK webhook endpoint
-		badWebhook := map[string]any{
+		storeWebhook := map[string]any{
 			"transaction_status": "settlement",
 			"transaction_id":     "tx-byok-settlement-1",
 			"status_code":        "200",
@@ -552,28 +581,32 @@ func TestGovernanceIntegration(t *testing.T) {
 			"fraud_status":       "accept",
 			"payment_type":       "qris",
 			"currency":           "IDR",
-			"signature_key":      signMidtransWebhook(providerOrderID, "200", grossStr, defaultFallbackKey),
 		}
-		badRes := call("POST", "/api/v1/payments/midtrans/webhook/central-cafe", nil, badWebhook)
-		if badRes.Code != http.StatusUnauthorized {
-			t.Fatalf("expected 401 when signing Store A webhook with wrong key, got %d: %s", badRes.Code, badRes.Body.String())
+		for _, wrongKey := range []string{defaultFallbackKey, tenantAServerKey} {
+			storeWebhook["signature_key"] = signMidtransWebhook(providerOrderID, "200", grossStr, wrongKey)
+			badRes := call("POST", "/api/v1/payments/midtrans/webhook/central-cafe", nil, storeWebhook)
+			if badRes.Code != http.StatusUnauthorized {
+				t.Fatalf("expected 401 with wrong Store A signing key, got %d: %s", badRes.Code, badRes.Body.String())
+			}
 		}
 
-		// 2. Webhook signed with Store A's BYOK Server Key MUST succeed (200) and settle payment to paid
-		goodWebhook := map[string]any{
-			"transaction_status": "settlement",
-			"transaction_id":     "tx-byok-settlement-1",
-			"status_code":        "200",
-			"order_id":           providerOrderID,
-			"gross_amount":       grossStr,
-			"fraud_status":       "accept",
-			"payment_type":       "qris",
-			"currency":           "IDR",
-			"signature_key":      signMidtransWebhook(providerOrderID, "200", grossStr, tenantAServerKey),
+		storeWebhook["signature_key"] = signMidtransWebhook(providerOrderID, "200", grossStr, platformSignatureKey)
+		wrongLane := call("POST", "/api/v1/payments/midtrans/webhook", nil, storeWebhook)
+		if wrongLane.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for platform signature on a store payment, got %d: %s", wrongLane.Code, wrongLane.Body.String())
 		}
-		goodRes := call("POST", "/api/v1/payments/midtrans/webhook/central-cafe", nil, goodWebhook)
+		before := call("GET", "/api/v1/store/payment-credentials", ownerA, nil)
+		if strings.Contains(before.Body.String(), "webhook_verified_at") {
+			t.Fatal("rejected notices must not produce callback evidence")
+		}
+		storeWebhook["signature_key"] = signMidtransWebhook(providerOrderID, "200", grossStr, tenantASignatureKey)
+		goodRes := call("POST", "/api/v1/payments/midtrans/webhook/central-cafe", nil, storeWebhook)
 		if goodRes.Code != http.StatusOK {
 			t.Fatalf("expected 200 on valid Store A BYOK webhook, got %d: %s", goodRes.Code, goodRes.Body.String())
+		}
+		after := call("GET", "/api/v1/store/payment-credentials", ownerA, nil)
+		if after.Code != http.StatusOK || !strings.Contains(after.Body.String(), "webhook_verified_at") {
+			t.Fatal("accepted settlement must record tenant callback evidence")
 		}
 
 		var settledStatus string
@@ -581,6 +614,19 @@ func TestGovernanceIntegration(t *testing.T) {
 			return tx.GetContext(ctx, &settledStatus, `SELECT status FROM payments WHERE store_id = $1 AND id = $2`, storeAID, payRes.Payment.ID)
 		}); err != nil || settledStatus != string(domain.PaymentStatusPaid) {
 			t.Fatalf("expected payment status 'paid' after BYOK webhook, got %q (err=%v)", settledStatus, err)
+		}
+		rotate := call("PUT", "/api/v1/store/payment-credentials", ownerA, map[string]any{
+			"environment": "sandbox", "merchant_id": "G111111111", "client_key": "SB-Mid-client-TenantAClientKey11",
+			"is_enabled": true, "signature_secret_key": tenantASignatureKey,
+		})
+		if rotate.Code != http.StatusOK || strings.Contains(rotate.Body.String(), "webhook_verified_at") ||
+			!strings.Contains(rotate.Body.String(), "connection_verified_at") {
+			t.Fatalf("replacing the signature key must invalidate callback evidence only, got %d", rotate.Code)
+		}
+		call("POST", "/api/v1/payments/midtrans/webhook/central-cafe", nil, storeWebhook)
+		afterReplay := call("GET", "/api/v1/store/payment-credentials", ownerA, nil)
+		if strings.Contains(afterReplay.Body.String(), "webhook_verified_at") {
+			t.Fatal("replaying an old settlement must not revalidate a changed callback configuration")
 		}
 	})
 
@@ -762,7 +808,6 @@ func TestGovernanceIntegration(t *testing.T) {
 			"fraud_status":       "accept",
 			"payment_type":       "qris",
 			"currency":           "IDR",
-			"signature_key":      signMidtransWebhook(provOrderID, "200", grossStr, defaultFallbackKey),
 		}
 		// A tenant holds its own BYOK key. Signing the platform invoice with it on the tenant route must not
 		// settle Lane 1 (security review 2026-11-26): the payment lane finds no payment and answers 404.
@@ -781,6 +826,24 @@ func TestGovernanceIntegration(t *testing.T) {
 			t.Fatalf("platform invoice must stay unpaid after a tenant-signed webhook, got %q (err=%v)", invStatus, err)
 		}
 
+		platWebhook["signature_key"] = signMidtransWebhook(provOrderID, "200", grossStr, defaultFallbackKey)
+		rotatedConfig := *cfg
+		rotatedConfig.PlatformMidtransServerKey = "fixture-rotated-platform-api"
+		rotatedConfig.PlatformMidtransSignatureSecretKey = "fixture-rotated-platform-signature"
+		mh.SetGovernanceService(service.NewGovernanceService(db, &rotatedConfig))
+		mh.SetPlatformClient(midtrans.NewClientWithKey(rotatedConfig.PlatformMidtransServerKey, false).
+			WithSignatureSecretKey(rotatedConfig.PlatformMidtransSignatureSecretKey))
+		defer mh.SetGovernanceService(govSvc)
+		defer mh.SetPlatformClient(midtrans.NewClientWithKey("fixture-platform-api", false).WithSignatureSecretKey(platformSignatureKey))
+		wrongLane := call("POST", "/api/v1/payments/midtrans/webhook", nil, platWebhook)
+		if wrongLane.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for default signature on platform invoice, got %d: %s", wrongLane.Code, wrongLane.Body.String())
+		}
+		platWebhook["signature_key"] = signMidtransWebhook(provOrderID, "200", grossStr, rotatedConfig.PlatformMidtransSignatureSecretKey)
+		if res := call("POST", "/api/v1/payments/midtrans/webhook", nil, platWebhook); res.Code != http.StatusUnauthorized {
+			t.Fatalf("new merchant signature must not settle a historical invoice: %d", res.Code)
+		}
+		platWebhook["signature_key"] = signMidtransWebhook(provOrderID, "200", grossStr, platformSignatureKey)
 		wh1 := call("POST", "/api/v1/payments/midtrans/webhook", nil, platWebhook)
 		if wh1.Code != http.StatusOK || !strings.Contains(wh1.Body.String(), `"lane":"platform_subscription"`) {
 			t.Fatalf("expected 200 OK settling Lane 1 platform invoice webhook, got %d: %s", wh1.Code, wh1.Body.String())
