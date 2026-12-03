@@ -110,7 +110,7 @@ if [[ -n "${MIGRATION_IMAGE:-}" ]]; then
   migration_password="$(docker exec "${DRILL_CONTAINER}" printenv DB_MIGRATOR_PASSWORD)"
   app_password="$(docker exec "${DRILL_CONTAINER}" printenv DB_APP_PASSWORD)"
   docker run --rm --network "container:${DRILL_CONTAINER}" \
-    -e APP_ENV=drill \
+    -e APP_ENV=test \
     -e "DATABASE_URL=postgres://cassy_migrator:${migration_password}@127.0.0.1:5432/${DRILL_DB}?sslmode=disable" \
     -e DB_APP_USER=cassy_app -e "DB_APP_PASSWORD=${app_password}" \
     --entrypoint /app/cassy-migrate "${MIGRATION_IMAGE}" -action=up
@@ -122,7 +122,14 @@ q() { # container, user, db, sql
 }
 
 echo "[DRILL] Checking that cassy_app can read the restored schema (GRANTs restored)..."
-q "${DRILL_CONTAINER}" cassy_app "${DRILL_DB}" "SELECT count(*) FROM orders" >/dev/null
+runtime_orders="$(q "${DRILL_CONTAINER}" cassy_app "${DRILL_DB}" "SELECT count(*) FROM orders")"
+runtime_privileged="$(q "${DRILL_CONTAINER}" cassy_app "${DRILL_DB}" "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user")"
+ledger_rls="$(q "${DRILL_CONTAINER}" postgres "${DRILL_DB}" "SELECT count(*) = 2 AND bool_and(relrowsecurity) FROM pg_class WHERE oid IN ('orders'::regclass, 'payments'::regclass)")"
+if [[ "${runtime_orders}" != 0 || "${runtime_privileged}" != f || "${ledger_rls}" != t ]]; then
+  echo "[DRILL ERROR] Runtime role or restored ledger RLS does not fail closed without a tenant." >&2
+  exit 1
+fi
+echo "[DRILL] Runtime NOBYPASSRLS and unbound tenant isolation verified."
 
 COUNT_SQL="SELECT (SELECT count(*) FROM schema_migrations)||' '||(SELECT count(*) FROM stores)||' '||(SELECT count(*) FROM orders)||' '||(SELECT count(*) FROM payments)||' '||(SELECT count(*) FROM audit_logs)"
 read -r R_MIG R_STORES R_ORDERS R_PAYMENTS R_AUDIT <<< "$(q "${DRILL_CONTAINER}" postgres "${DRILL_DB}" "${COUNT_SQL}")"

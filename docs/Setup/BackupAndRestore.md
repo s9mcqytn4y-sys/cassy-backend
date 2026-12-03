@@ -72,3 +72,13 @@ The `cassy_backup` role is created by `../Docker/Postgres/InitCassyRoles.sh` on 
 ## 5. Not covered yet
 
 - RPO below 1 hour (WAL archiving): ticket P2-08, only if a client contract requires it.
+
+## 6. Bukti restore demo 4 Desember 2026 WIB
+
+Backup baru dari database demo aktif `cassy_demo` diunggah melalui `BackupToR2.sh` pada 00:40 WIB, termasuk promosi daily dan monthly. Konfigurasi yang tersedia berada di WSL `/etc/mycaffe/backup.env`; nama database di konfigurasi itu masih memakai identitas lama. Eksekusi ini mengoverride metadata sumber hanya di proses, tanpa mengubah file rahasia. Docker Desktop adalah engine sumber demo, sedangkan Docker native WSL menjalankan container restore sementara.
+
+`InvokeRestoreDrill.sh` memulihkan objek `hourly/backup_cassy_demo_20261203_174016Z.dump.gpg`. Checksum dan dekripsi lulus. Opsi `MIGRATION_IMAGE=cassy-api:pilot-recovery` menerapkan migrasi 086 dan 087 pada hasil restore sebelum pemeriksaan runtime. Hasil akhir: 87 migrasi, 2 gerai, 15 order, 11 pembayaran, 3 audit log, `RESULT PASS`, durasi 59 detik. Runtime `cassy_app` bukan superuser, tidak memiliki BYPASSRLS, dan tidak dapat membaca order tanpa konteks tenant. RLS pada orders dan payments tetap aktif.
+
+Perbandingan live otomatis dilewati karena container sumber berada di engine berbeda. Pembacaan sumber secara terpisah sebelum drill menghasilkan 85 migrasi, 2 gerai, 15 order, 11 pembayaran, dan 3 audit log. Jumlah data cocok sesudah upgrade dua migrasi aditif. Ini membuktikan satu backup dan restore demo aktual melalui R2. Jadwal terpasang, retensi bucket, jaminan RPO berulang, dan restore pada VPS produksi belum dibuktikan oleh eksekusi ini.
+
+Pemilihan `BACKUP_OBJECT=latest` memakai waktu modifikasi R2. Jangan mengurutkan hanya berdasarkan nama: pergantian nama database dapat membuat prefix lama terpilih meski timestamp backup baru lebih mutakhir. Invoice lama tanpa snapshot kredensial tetap mengikuti aturan rekonsiliasi pada [rotasi invoice platform](../Architecture/PlatformInvoiceRotation.md).
