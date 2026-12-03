@@ -103,14 +103,11 @@ func (h *MidtransHandler) HandleWebhook(c *gin.Context) {
 
 	defaultValid := h.midtransClient != nil && h.midtransClient.VerifySignature(notif.OrderID, notif.StatusCode, notif.GrossAmount, notif.SignatureKey)
 	platformValid := h.platformClient != nil && h.platformClient.VerifySignature(notif.OrderID, notif.StatusCode, notif.GrossAmount, notif.SignatureKey)
-	if !defaultValid && !platformValid {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid signature key"})
-		return
-	}
 	platformInvoice := false
 	if h.governanceService != nil {
 		var err error
-		platformInvoice, err = h.governanceService.IsPlatformWebhookInvoice(c.Request.Context(), trimmedOrderID)
+		platformInvoice, platformValid, err = h.governanceService.VerifyPlatformWebhookSignature(c.Request.Context(),
+			service.MidtransWebhookInput{OrderID: notif.OrderID, StatusCode: notif.StatusCode, GrossAmount: notif.GrossAmount}, notif.SignatureKey)
 		if err != nil {
 			c.Header("Retry-After", "60")
 			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "deferred", "message": "payment route temporarily unavailable"})

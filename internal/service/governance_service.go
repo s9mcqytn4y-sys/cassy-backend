@@ -50,12 +50,6 @@ func WithGovernanceGatewayBuilder(fn func(serverKey string, isProduction bool) G
 	}
 }
 
-func WithPlatformGatewayClient(client GatewayClient) GovernanceOption {
-	return func(s *GovernanceService) {
-		s.platformGateway = normalizeGatewayClient(client)
-	}
-}
-
 func WithGovernanceMailer(sender mailer.Sender, appPublicURL string) GovernanceOption {
 	return func(s *GovernanceService) {
 		s.mailSender = sender
@@ -66,17 +60,17 @@ func WithGovernanceMailer(sender mailer.Sender, appPublicURL string) GovernanceO
 }
 
 type GovernanceService struct {
-	db               *sqlx.DB
-	authRepo         *postgres.AuthRepository
-	box              *secretbox.Box
-	platformGateway  GatewayClient
-	gatewayBuilder   func(serverKey string, isProduction bool) GatewayClient
-	mailSender       mailer.Sender
-	appPublicURL     string
-	appEnv           string
-	platformEnv      string
-	defaultStoreProd bool
-	nowFunc          func() time.Time
+	platformCredentials platformCredentials
+	db                  *sqlx.DB
+	authRepo            *postgres.AuthRepository
+	box                 *secretbox.Box
+	gatewayBuilder      func(serverKey string, isProduction bool) GatewayClient
+	mailSender          mailer.Sender
+	appPublicURL        string
+	appEnv              string
+	platformEnv         string
+	defaultStoreProd    bool
+	nowFunc             func() time.Time
 }
 
 func NewGovernanceService(db *sqlx.DB, cfg *config.Config, opts ...GovernanceOption) *GovernanceService {
@@ -85,7 +79,6 @@ func NewGovernanceService(db *sqlx.DB, cfg *config.Config, opts ...GovernanceOpt
 	platformEnv := "sandbox"
 	appPublicURL := ""
 	var defaultStoreProd bool
-	var platformGW GatewayClient
 
 	if cfg != nil {
 		if cfg.AppEnv != "" {
@@ -97,23 +90,14 @@ func NewGovernanceService(db *sqlx.DB, cfg *config.Config, opts ...GovernanceOpt
 		if cfg.PlatformMidtransIsProduction {
 			platformEnv = "production"
 		}
-		if strings.TrimSpace(cfg.PlatformMidtransServerKey) != "" {
-			mc := midtrans.NewClientWithKey(cfg.PlatformMidtransServerKey, cfg.PlatformMidtransIsProduction).
-				WithSignatureSecretKey(cfg.PlatformMidtransSignatureSecretKey)
-			if strings.HasPrefix(strings.ToLower(appPublicURL), "https://") {
-				mc = mc.WithDefaultNotificationURL(appPublicURL + "/api/v1/payments/midtrans/webhook")
-			}
-			platformGW = mc
-		}
 	}
 
 	box, _ := secretbox.NewDevFallback(rawEncKey, appEnv)
 
 	svc := &GovernanceService{
-		db:              db,
-		authRepo:        postgres.NewAuthRepository(),
-		box:             box,
-		platformGateway: normalizeGatewayClient(platformGW),
+		db:       db,
+		authRepo: postgres.NewAuthRepository(),
+		box:      box,
 		gatewayBuilder: func(serverKey string, isProduction bool) GatewayClient {
 			return midtrans.NewClientWithKey(serverKey, isProduction)
 		},
@@ -122,6 +106,10 @@ func NewGovernanceService(db *sqlx.DB, cfg *config.Config, opts ...GovernanceOpt
 		platformEnv:      platformEnv,
 		defaultStoreProd: defaultStoreProd,
 		nowFunc:          time.Now,
+	}
+	if cfg != nil {
+		svc.platformCredentials = platformCredentials{ServerKey: cfg.PlatformMidtransServerKey,
+			SignatureSecretKey: cfg.PlatformMidtransSignatureSecretKey, IsProduction: cfg.PlatformMidtransIsProduction}
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -1779,15 +1767,21 @@ func (s *GovernanceService) CreatePlatformSubscriptionInvoice(ctx context.Contex
 		UpdatedAt:           now,
 	}
 
+	snapshot, err := s.sealPlatformCredentials(inv)
+	if err != nil {
+		return nil, err
+	}
+	inv.GatewayCredentialsCiphertext = snapshot
+
 	// Phase 1: Persist platform invoice inside tenant RLS transaction.
 	if err := database.WithTenantTx(ctx, s.db, storeID, func(tx *sqlx.Tx) error {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO platform_invoices (
 				id, store_id, invoice_number, plan_code, billing_cycle, amount_idr,
-				status, provider_environment, provider_order_id, due_at, created_at, updated_at
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
+				status, provider_environment, provider_order_id, due_at, created_at, updated_at, gateway_credentials_ciphertext
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12)
 		`, inv.ID, inv.StoreID, inv.InvoiceNumber, inv.PlanCode, inv.BillingCycle, inv.AmountIDR,
-			inv.Status, inv.ProviderEnvironment, providerOrderID, inv.DueAt, now); err != nil {
+			inv.Status, inv.ProviderEnvironment, providerOrderID, inv.DueAt, now, snapshot); err != nil {
 			return err
 		}
 		return s.writeGovernanceAuditTx(ctx, tx, storeID, &userID, "tenant_owner", "PLATFORM_INVOICE_CREATED",
@@ -1807,10 +1801,14 @@ func (s *GovernanceService) CreatePlatformSubscriptionInvoice(ctx context.Contex
 // the Idempotency-Key, so a retry after a lost response returns the original charge instead of a
 // second one. Failures are logged (order id and error only) and leave the invoice without a QR.
 func (s *GovernanceService) chargePlatformInvoice(ctx context.Context, inv *domain.PlatformInvoice) {
-	if s.platformGateway == nil || inv.ProviderOrderID == nil {
+	if inv.ProviderOrderID == nil {
 		return
 	}
-	resp, err := s.platformGateway.ChargeCoreAPI(ctx, midtrans.ChargeRequest{
+	gateway, err := s.platformGatewayForInvoice(inv)
+	if err != nil {
+		return
+	}
+	resp, err := gateway.ChargeCoreAPI(ctx, midtrans.ChargeRequest{
 		OrderID:        *inv.ProviderOrderID,
 		Amount:         inv.AmountIDR,
 		Method:         domain.PaymentMethodQRIS,
@@ -1847,7 +1845,7 @@ func (s *GovernanceService) SyncPlatformInvoice(ctx context.Context, actor *Auth
 		err := database.WithTenantTx(ctx, s.db, actor.Staff.Store.ID, func(tx *sqlx.Tx) error {
 			return tx.GetContext(ctx, &inv, `
 				SELECT id, store_id, invoice_number, plan_code, billing_cycle, amount_idr,
-				       status, provider_environment, provider_order_id, provider_qr_string,
+				       status, provider_environment, provider_order_id, provider_qr_string, gateway_credentials_ciphertext,
 				       provider_va_number, paid_at, due_at, created_at, updated_at
 				FROM platform_invoices WHERE store_id = $1 AND id = $2
 			`, actor.Staff.Store.ID, id)
@@ -1861,14 +1859,18 @@ func (s *GovernanceService) SyncPlatformInvoice(ctx context.Context, actor *Auth
 	if err != nil {
 		return nil, err
 	}
-	if inv.Status != domain.PlatformInvoicePending || s.platformGateway == nil || inv.ProviderOrderID == nil {
+	if inv.Status != domain.PlatformInvoicePending || inv.ProviderOrderID == nil {
 		return inv, nil
+	}
+	gateway, err := s.platformGatewayForInvoice(inv)
+	if err != nil {
+		return nil, err
 	}
 	if inv.ProviderQRString == "" {
 		s.chargePlatformInvoice(ctx, inv)
 		return inv, nil
 	}
-	st, err := s.platformGateway.CheckTransaction(ctx, *inv.ProviderOrderID)
+	st, err := gateway.CheckTransaction(ctx, *inv.ProviderOrderID)
 	if err != nil || st == nil {
 		log.Printf("[PLATFORM INVOICE] store_id=%s order_id=%s status check failed: %v", inv.StoreID, *inv.ProviderOrderID, err)
 		return inv, nil

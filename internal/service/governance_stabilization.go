@@ -436,18 +436,6 @@ type PlatformWebhookResult struct {
 	Ignored   bool
 }
 
-// IsPlatformWebhookInvoice classifies an already signature-checked callback without writing.
-func (s *GovernanceService) IsPlatformWebhookInvoice(ctx context.Context, providerOrderID string) (bool, error) {
-	if s == nil || s.db == nil {
-		return false, ErrGovernanceNotFound
-	}
-	var exists bool
-	err := s.db.GetContext(ctx, &exists, `SELECT EXISTS (
-  SELECT 1 FROM resolve_platform_invoice_webhook_context($1)
- )`, providerOrderID)
-	return exists, err
-}
-
 func (s *GovernanceService) ProcessPlatformInvoiceWebhook(ctx context.Context, input MidtransWebhookInput) (*PlatformWebhookResult, error) {
 	if s == nil || s.db == nil {
 		return nil, ErrGovernanceNotFound

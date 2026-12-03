@@ -156,21 +156,25 @@ func TestGovernanceIntegration(t *testing.T) {
 	mailCapture := &captureMailSender{}
 
 	cfg := &config.Config{
-		AppEnv:                       "staging",
-		AppPublicURL:                 "https://demo.abbdullaziz.online",
-		CredentialEncryptionKey:      encKey,
-		PlatformAdminAPIKey:          platformAdminKey,
-		MidtransIsProduction:         false,
-		MidtransServerKey:            defaultFallbackKey,
-		PlatformMidtransIsProduction: false,
+		AppEnv:                             "staging",
+		AppPublicURL:                       "https://demo.abbdullaziz.online",
+		CredentialEncryptionKey:            encKey,
+		PlatformAdminAPIKey:                platformAdminKey,
+		MidtransIsProduction:               false,
+		MidtransServerKey:                  defaultFallbackKey,
+		PlatformMidtransServerKey:          "fixture-platform-api",
+		PlatformMidtransSignatureSecretKey: platformSignatureKey,
+		PlatformMidtransIsProduction:       false,
 	}
 
 	govSvc := service.NewGovernanceService(
 		db,
 		cfg,
-		service.WithPlatformGatewayClient(platformBillingGateway),
 		service.WithGovernanceMailer(mailCapture, cfg.AppPublicURL),
 		service.WithGovernanceGatewayBuilder(func(serverKey string, _ bool) service.GatewayClient {
+			if serverKey == "fixture-platform-api" {
+				return platformBillingGateway
+			}
 			gw, ok := byokGatewaysByKey[serverKey]
 			if !ok {
 				gw = &stubGatewayClient{label: "byok-" + serverKey[len(serverKey)-4:]}
@@ -823,9 +827,21 @@ func TestGovernanceIntegration(t *testing.T) {
 		}
 
 		platWebhook["signature_key"] = signMidtransWebhook(provOrderID, "200", grossStr, defaultFallbackKey)
+		rotatedConfig := *cfg
+		rotatedConfig.PlatformMidtransServerKey = "fixture-rotated-platform-api"
+		rotatedConfig.PlatformMidtransSignatureSecretKey = "fixture-rotated-platform-signature"
+		mh.SetGovernanceService(service.NewGovernanceService(db, &rotatedConfig))
+		mh.SetPlatformClient(midtrans.NewClientWithKey(rotatedConfig.PlatformMidtransServerKey, false).
+			WithSignatureSecretKey(rotatedConfig.PlatformMidtransSignatureSecretKey))
+		defer mh.SetGovernanceService(govSvc)
+		defer mh.SetPlatformClient(midtrans.NewClientWithKey("fixture-platform-api", false).WithSignatureSecretKey(platformSignatureKey))
 		wrongLane := call("POST", "/api/v1/payments/midtrans/webhook", nil, platWebhook)
 		if wrongLane.Code != http.StatusUnauthorized {
 			t.Fatalf("expected 401 for default signature on platform invoice, got %d: %s", wrongLane.Code, wrongLane.Body.String())
+		}
+		platWebhook["signature_key"] = signMidtransWebhook(provOrderID, "200", grossStr, rotatedConfig.PlatformMidtransSignatureSecretKey)
+		if res := call("POST", "/api/v1/payments/midtrans/webhook", nil, platWebhook); res.Code != http.StatusUnauthorized {
+			t.Fatalf("new merchant signature must not settle a historical invoice: %d", res.Code)
 		}
 		platWebhook["signature_key"] = signMidtransWebhook(provOrderID, "200", grossStr, platformSignatureKey)
 		wh1 := call("POST", "/api/v1/payments/midtrans/webhook", nil, platWebhook)

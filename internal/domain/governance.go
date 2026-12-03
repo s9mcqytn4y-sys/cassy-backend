@@ -198,21 +198,22 @@ type StoreKYBProfile struct {
 }
 
 type PlatformInvoice struct {
-	ID                  uuid.UUID             `json:"id" db:"id"`
-	StoreID             uuid.UUID             `json:"store_id" db:"store_id"`
-	InvoiceNumber       string                `json:"invoice_number" db:"invoice_number"`
-	PlanCode            string                `json:"plan_code" db:"plan_code"`
-	BillingCycle        BillingCycle          `json:"billing_cycle" db:"billing_cycle"`
-	AmountIDR           int64                 `json:"amount_idr" db:"amount_idr"`
-	Status              PlatformInvoiceStatus `json:"status" db:"status"`
-	ProviderEnvironment string                `json:"provider_environment" db:"provider_environment"`
-	ProviderOrderID     *string               `json:"provider_order_id,omitempty" db:"provider_order_id"`
-	ProviderQRString    string                `json:"provider_qr_string,omitempty" db:"provider_qr_string"`
-	ProviderVANumber    string                `json:"provider_va_number,omitempty" db:"provider_va_number"`
-	PaidAt              *time.Time            `json:"paid_at,omitempty" db:"paid_at"`
-	DueAt               time.Time             `json:"due_at" db:"due_at"`
-	CreatedAt           time.Time             `json:"created_at" db:"created_at"`
-	UpdatedAt           time.Time             `json:"updated_at" db:"updated_at"`
+	GatewayCredentialsCiphertext []byte                `json:"-" db:"gateway_credentials_ciphertext"`
+	ID                           uuid.UUID             `json:"id" db:"id"`
+	StoreID                      uuid.UUID             `json:"store_id" db:"store_id"`
+	InvoiceNumber                string                `json:"invoice_number" db:"invoice_number"`
+	PlanCode                     string                `json:"plan_code" db:"plan_code"`
+	BillingCycle                 BillingCycle          `json:"billing_cycle" db:"billing_cycle"`
+	AmountIDR                    int64                 `json:"amount_idr" db:"amount_idr"`
+	Status                       PlatformInvoiceStatus `json:"status" db:"status"`
+	ProviderEnvironment          string                `json:"provider_environment" db:"provider_environment"`
+	ProviderOrderID              *string               `json:"provider_order_id,omitempty" db:"provider_order_id"`
+	ProviderQRString             string                `json:"provider_qr_string,omitempty" db:"provider_qr_string"`
+	ProviderVANumber             string                `json:"provider_va_number,omitempty" db:"provider_va_number"`
+	PaidAt                       *time.Time            `json:"paid_at,omitempty" db:"paid_at"`
+	DueAt                        time.Time             `json:"due_at" db:"due_at"`
+	CreatedAt                    time.Time             `json:"created_at" db:"created_at"`
+	UpdatedAt                    time.Time             `json:"updated_at" db:"updated_at"`
 }
 
 type TenantClearanceRequest struct {
