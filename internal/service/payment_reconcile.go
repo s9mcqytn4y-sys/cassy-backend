@@ -114,13 +114,14 @@ func (s *PaymentService) ReconcileStalePendingPayments(
 	if len(candidates) == 0 {
 		return 0, nil
 	}
-	gateway, err := s.gatewayForStore(ctx, trustedStoreID)
-	if err != nil {
-		return 0, err
-	}
-
 	var reconciledCount int
+	var gatewayErr error
 	for _, candidate := range candidates {
+		gateway, err := gatewayForPayment(ctx, s.db, trustedStoreID, s.storeGatewayResolver, s.midtransClient, candidate)
+		if err != nil {
+			gatewayErr = err
+			continue
+		}
 		statusResp, checkErr := gateway.CheckTransaction(ctx, candidate.ProviderOrderID)
 		if checkErr != nil || statusResp == nil {
 			continue
@@ -136,7 +137,7 @@ func (s *PaymentService) ReconcileStalePendingPayments(
 			continue
 		}
 
-		err := database.WithTenantTx(ctx, s.db, trustedStoreID, func(tx *sqlx.Tx) error {
+		err = database.WithTenantTx(ctx, s.db, trustedStoreID, func(tx *sqlx.Tx) error {
 			order, _, err := s.orderRepo.GetOrderByIDForUpdate(ctx, tx, trustedStoreID, candidate.OrderID)
 			if err != nil {
 				return err
@@ -194,7 +195,7 @@ func (s *PaymentService) ReconcileStalePendingPayments(
 			return reconciledCount, err
 		}
 	}
-	return reconciledCount, nil
+	return reconciledCount, gatewayErr
 }
 
 // RunReconciliationCycle discovers tenants with overdue unpaid orders or pending Midtrans

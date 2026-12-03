@@ -375,12 +375,13 @@ func (s *PaymentService) initiateMidtransGatewayPayment(
 	requestHash := computePaymentInitiationHash(trustedStoreID, input)
 
 	var (
-		phase1Payment                 *domain.Payment
-		phase1Order                   *domain.Order
-		phase1Split                   *domain.PaymentSplit
-		immediateReplay               bool
-		reconcileExistingBeforeCharge bool
-		gwClient                      = s.midtransClient
+		phase1Payment                                    *domain.Payment
+		phase1Order                                      *domain.Order
+		phase1Split                                      *domain.PaymentSplit
+		immediateReplay                                  bool
+		reconcileExistingBeforeCharge                    bool
+		gwClient                                         = s.midtransClient
+		gatewayKind, gatewayMerchant, gatewayEnvironment string
 	)
 
 	// Phase 1: Short database transaction to check idempotency and persist/lock the pending attempt.
@@ -409,6 +410,9 @@ func (s *PaymentService) initiateMidtransGatewayPayment(
 		}
 		if gwClient == nil {
 			return errors.New("midtrans gateway client is not configured")
+		}
+		if client, ok := gwClient.(identifiedGateway); ok {
+			gatewayKind, gatewayMerchant, gatewayEnvironment = client.MerchantIdentity()
 		}
 
 		existing, err := s.paymentRepo.GetPaymentByIdempotencyKeyForUpdate(ctx, tx, trustedStoreID, input.IdempotencyKey)
@@ -515,21 +519,24 @@ func (s *PaymentService) initiateMidtransGatewayPayment(
 		paymentID := uuid.New()
 		splitID := split.ID
 		payment := &domain.Payment{
-			ID:              paymentID,
-			StoreID:         trustedStoreID,
-			OrderID:         order.ID,
-			SplitID:         &splitID,
-			ShiftID:         activeShiftID,
-			AttemptNo:       attemptNo,
-			IdempotencyKey:  input.IdempotencyKey,
-			RequestHash:     requestHash,
-			Provider:        "midtrans",
-			ProviderOrderID: paymentID.String(),
-			Amount:          split.TotalAmount - split.PaidAmount, // V12: the remaining balance after direct tenders
-			RefundedAmount:  0,
-			Method:          input.Method,
-			Bank:            input.Bank,
-			Status:          domain.PaymentStatusPending,
+			ID:                    paymentID,
+			StoreID:               trustedStoreID,
+			OrderID:               order.ID,
+			SplitID:               &splitID,
+			ShiftID:               activeShiftID,
+			AttemptNo:             attemptNo,
+			IdempotencyKey:        input.IdempotencyKey,
+			RequestHash:           requestHash,
+			Provider:              "midtrans",
+			ProviderOrderID:       paymentID.String(),
+			GatewayCredentialKind: gatewayKind,
+			GatewayMerchantID:     gatewayMerchant,
+			GatewayEnvironment:    gatewayEnvironment,
+			Amount:                split.TotalAmount - split.PaidAmount, // V12: the remaining balance after direct tenders
+			RefundedAmount:        0,
+			Method:                input.Method,
+			Bank:                  input.Bank,
+			Status:                domain.PaymentStatusPending,
 		}
 		if err := s.paymentRepo.InsertPayment(ctx, tx, payment); err != nil {
 			return err
@@ -570,6 +577,11 @@ func (s *PaymentService) initiateMidtransGatewayPayment(
 			Split:              phase1Split,
 			IsIdempotentReplay: true,
 		}, nil
+	}
+
+	if phase1Payment.GatewayCredentialKind != "" &&
+		(phase1Payment.GatewayCredentialKind != gatewayKind || phase1Payment.GatewayMerchantID != gatewayMerchant || phase1Payment.GatewayEnvironment != gatewayEnvironment) {
+		return nil, fmt.Errorf("%w: gateway identity changed for pending attempt", ErrPaymentReconciliation)
 	}
 
 	// Network Phase (Outside DB Lock):

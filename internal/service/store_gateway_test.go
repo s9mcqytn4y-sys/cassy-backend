@@ -1,9 +1,33 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"testing"
+
+	"github.com/google/uuid"
+	"github.com/s9mcqytn4y-sys/cassy-backend/internal/domain"
+	"github.com/s9mcqytn4y-sys/cassy-backend/internal/pkg/midtrans"
 )
+
+func TestGatewayForPaymentDefaultSnapshot(t *testing.T) {
+	current := midtrans.NewClientWithKey("fixture-api-key", false).WithMerchantIdentity("default", "fixture-merchant")
+	payment := domain.Payment{GatewayCredentialKind: "default", GatewayMerchantID: "fixture-merchant", GatewayEnvironment: "sandbox"}
+	chosen, err := gatewayForPayment(context.Background(), nil, uuid.New(), nil, current, payment)
+	if err != nil || chosen != current {
+		t.Fatalf("original default gateway was not selected: %v", err)
+	}
+	for _, snapshot := range []domain.Payment{
+		{},
+		{GatewayCredentialKind: "default", GatewayMerchantID: "previous-merchant", GatewayEnvironment: "sandbox"},
+		{GatewayCredentialKind: "default", GatewayMerchantID: "fixture-merchant", GatewayEnvironment: "production"},
+	} {
+		chosen, err := gatewayForPayment(context.Background(), nil, uuid.New(), nil, current, snapshot)
+		if chosen != nil || !errors.Is(err, ErrPaymentReconciliation) {
+			t.Fatalf("expected unmatched history to require reconciliation: %v", err)
+		}
+	}
+}
 
 type namedGateway struct {
 	GatewayClient

@@ -101,26 +101,32 @@ func (h *MidtransHandler) HandleWebhook(c *gin.Context) {
 		return
 	}
 
-	// 2. Verify SHA-512(order_id + status_code + gross_amount + server_key) against either
-	// the default store client or the dedicated Lane 1 Platform client.
-	sigValid := false
-	if h.midtransClient != nil && h.midtransClient.VerifySignature(notif.OrderID, notif.StatusCode, notif.GrossAmount, notif.SignatureKey) {
-		sigValid = true
+	defaultValid := h.midtransClient != nil && h.midtransClient.VerifySignature(notif.OrderID, notif.StatusCode, notif.GrossAmount, notif.SignatureKey)
+	platformValid := h.platformClient != nil && h.platformClient.VerifySignature(notif.OrderID, notif.StatusCode, notif.GrossAmount, notif.SignatureKey)
+	if !defaultValid && !platformValid {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid signature key"})
+		return
 	}
-	if !sigValid && h.platformClient != nil && h.platformClient.VerifySignature(notif.OrderID, notif.StatusCode, notif.GrossAmount, notif.SignatureKey) {
-		sigValid = true
+	platformInvoice := false
+	if h.governanceService != nil {
+		var err error
+		platformInvoice, err = h.governanceService.IsPlatformWebhookInvoice(c.Request.Context(), trimmedOrderID)
+		if err != nil {
+			c.Header("Retry-After", "60")
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "deferred", "message": "payment route temporarily unavailable"})
+			return
+		}
 	}
-	if !sigValid {
-		log.Printf("[SECURITY] Invalid Midtrans signature received for provider order ID: %s", trimmedOrderID)
+	if (platformInvoice && !platformValid) || (!platformInvoice && !defaultValid) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid signature key"})
 		return
 	}
 
-	h.processVerifiedNotification(c, body, notif, trimmedOrderID)
+	h.processVerifiedNotification(c, body, notif, trimmedOrderID, service.VerifiedByokWebhook{}, platformInvoice)
 }
 
-// HandleTenantWebhook processes Midtrans Core API notifications signed with a specific tenant's
-// BYOK Server Key (POST /api/v1/payments/midtrans/webhook/:store_slug).
+// HandleTenantWebhook verifies Midtrans notifications using the tenant's BYOK signing configuration
+// (POST /api/v1/payments/midtrans/webhook/:store_slug).
 func (h *MidtransHandler) HandleTenantWebhook(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, MaxWebhookBodyBytes)
 	body, err := io.ReadAll(c.Request.Body)
@@ -156,7 +162,7 @@ func (h *MidtransHandler) HandleTenantWebhook(c *gin.Context) {
 		return
 	}
 
-	verified, err := h.governanceService.VerifyTenantWebhookSignature(
+	verifiedByok, err := h.governanceService.VerifyTenantWebhookSignature(
 		c.Request.Context(),
 		storeSlug,
 		notif.OrderID,
@@ -174,16 +180,16 @@ func (h *MidtransHandler) HandleTenantWebhook(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"status": "deferred", "message": "tenant gateway verifier temporarily unavailable"})
 		return
 	}
-	if !verified {
+	if verifiedByok == (service.VerifiedByokWebhook{}) {
 		log.Printf("[SECURITY] Invalid tenant BYOK Midtrans signature store_slug=%s provider_order_id=%s", storeSlug, trimmedOrderID)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid signature key"})
 		return
 	}
 
-	h.processVerifiedNotification(c, body, notif, trimmedOrderID)
+	h.processVerifiedNotification(c, body, notif, trimmedOrderID, verifiedByok, false)
 }
 
-func (h *MidtransHandler) processVerifiedNotification(c *gin.Context, body []byte, notif MidtransNotificationPayload, trimmedOrderID string) {
+func (h *MidtransHandler) processVerifiedNotification(c *gin.Context, body []byte, notif MidtransNotificationPayload, trimmedOrderID string, verifiedByok service.VerifiedByokWebhook, platformInvoice bool) {
 
 	if !strings.EqualFold(strings.TrimSpace(notif.Currency), "IDR") {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "unsupported currency: only IDR is accepted"})
@@ -205,6 +211,8 @@ func (h *MidtransHandler) processVerifiedNotification(c *gin.Context, body []byt
 	}
 
 	webhookInput := service.MidtransWebhookInput{
+		VerifiedByok:      verifiedByok,
+		SharedCallback:    verifiedByok == (service.VerifiedByokWebhook{}),
 		OrderID:           notif.OrderID,
 		TransactionID:     notif.TransactionID,
 		StatusCode:        notif.StatusCode,
@@ -215,8 +223,12 @@ func (h *MidtransHandler) processVerifiedNotification(c *gin.Context, body []byt
 		Currency:          notif.Currency,
 	}
 
-	// Route Lane 1 Platform Subscription Invoices first when the order_id belongs to platform_invoices.
-	if h.governanceService != nil {
+	if webhookInput.SharedCallback && !platformInvoice {
+		_, webhookInput.VerifiedDefaultMerchantID, webhookInput.VerifiedDefaultEnvironment = h.midtransClient.MerchantIdentity()
+	}
+
+	// Only the shared callback can dispatch a platform invoice.
+	if platformInvoice {
 		platRes, platErr := h.governanceService.ProcessPlatformInvoiceWebhook(c.Request.Context(), webhookInput)
 		if platErr == nil {
 			outcome := "ok"
@@ -240,13 +252,11 @@ func (h *MidtransHandler) processVerifiedNotification(c *gin.Context, body []byt
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid platform invoice payment notification"})
 			return
 		}
-		if !errors.Is(platErr, service.ErrGovernanceNotFound) {
-			metrics.MidtransWebhookEvents.WithLabelValues("platform", "error").Inc()
-			log.Printf("[WEBHOOK ERROR] lane=platform provider_order_id=%s amount=%d error=%v", trimmedOrderID, grossAmountIDR, platErr)
-			c.Header("Retry-After", "60")
-			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "deferred", "message": "platform invoice notification could not be committed; provider retry requested"})
-			return
-		}
+		metrics.MidtransWebhookEvents.WithLabelValues("platform", "error").Inc()
+		log.Printf("[WEBHOOK ERROR] lane=platform provider_order_id=%s amount=%d error=%v", trimmedOrderID, grossAmountIDR, platErr)
+		c.Header("Retry-After", "60")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"status": "deferred", "message": "platform invoice notification could not be committed; provider retry requested"})
+		return
 	}
 
 	// Only require durable service availability after the payload has passed

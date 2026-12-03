@@ -242,6 +242,8 @@ type StorePaymentCredential struct {
 	IsEnabled                 bool       `json:"is_enabled" db:"is_enabled"`
 	FallbackStaticQRISEnabled bool       `json:"fallback_static_qris_enabled" db:"fallback_static_qris_enabled"`
 	LastVerifiedAt            *time.Time `json:"last_verified_at,omitempty" db:"last_verified_at"`
+	ConnectionVerifiedAt      *time.Time `json:"connection_verified_at,omitempty" db:"connection_verified_at"`
+	WebhookVerifiedAt         *time.Time `json:"webhook_verified_at,omitempty" db:"webhook_verified_at"`
 	UpdatedByUserID           *uuid.UUID `json:"updated_by_user_id,omitempty" db:"updated_by_user_id"`
 	UpdatedAt                 time.Time  `json:"updated_at" db:"updated_at"`
 }

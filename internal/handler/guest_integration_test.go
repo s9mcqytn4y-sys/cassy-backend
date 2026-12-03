@@ -276,15 +276,49 @@ func TestGuestQROrderingIteration5bIntegration(t *testing.T) {
 			t.Fatalf("quantity above 20 must be 422, got %d: %s", res.Code, res.Body.String())
 		}
 		before := stock()
-		res := order(deviceA, "a-1", 2)
-		if res.Code != http.StatusCreated {
-			t.Fatalf("guest order failed: %d: %s", res.Code, res.Body.String())
+		guest, err := guestSvc.Authenticate(ctx, deviceA)
+		if err != nil {
+			t.Fatalf("authenticate guest for concurrent checkout: %v", err)
 		}
-		var out struct {
-			Order         domain.Order `json:"order"`
-			TrackingToken string       `json:"tracking_token"`
+		const burst = 20
+		start := make(chan struct{})
+		type checkoutResult struct {
+			result *service.GuestOrderResult
+			err    error
 		}
-		_ = json.Unmarshal(res.Body.Bytes(), &out)
+		responses := make(chan checkoutResult, burst)
+		for range burst {
+			go func() {
+				<-start
+				result, err := guestSvc.CreateOrder(ctx, guest, service.GuestOrderInput{
+					IdempotencyKey: "a-1",
+					Items:          []service.OrderItemInput{{ProductID: productID, Quantity: 2}},
+				})
+				responses <- checkoutResult{result, err}
+			}()
+		}
+		close(start)
+		var out service.GuestOrderResult
+		responseIDs := make(map[uuid.UUID]bool)
+		creations := 0
+		for range burst {
+			response := <-responses
+			if response.err != nil {
+				t.Errorf("concurrent order failed: %v", response.err)
+				continue
+			}
+			result := response.result
+			if !result.IsIdempotentReplay {
+				creations++
+				out = *result
+			} else if result.TrackingToken != "" {
+				t.Error("a replay must not mint a tracking token")
+			}
+			responseIDs[result.Order.ID] = true
+		}
+		if creations != 1 || len(responseIDs) != 1 {
+			t.Fatalf("%d concurrent requests produced %d new responses and %d order IDs", burst, creations, len(responseIDs))
+		}
 		orderA1, trackingToken = out.Order.ID, out.TrackingToken
 		if out.Order.Status != domain.OrderStatusPendingPayment || out.Order.BillingMode != domain.BillingModePayFirst ||
 			out.Order.TableID == nil || out.Order.GuestSessionID == nil || len(trackingToken) != 43 {

@@ -122,15 +122,28 @@ type InitiatePaymentResult struct {
 	OpenDrawer         bool                 `json:"open_drawer"`
 }
 
+// VerifiedByokWebhook carries identity from the verifier, never from the HTTP body.
+type VerifiedByokWebhook struct {
+	StoreID          uuid.UUID
+	MerchantID       string
+	Environment      string
+	KeyVersion       int16
+	RequiresSnapshot bool
+}
+
 type MidtransWebhookInput struct {
-	OrderID           string
-	TransactionID     string
-	StatusCode        string
-	TransactionStatus string
-	GrossAmount       string
-	FraudStatus       string
-	PaymentType       string
-	Currency          string
+	VerifiedByok               VerifiedByokWebhook `json:"-"`
+	SharedCallback             bool                `json:"-"`
+	VerifiedDefaultMerchantID  string              `json:"-"`
+	VerifiedDefaultEnvironment string              `json:"-"`
+	OrderID                    string
+	TransactionID              string
+	StatusCode                 string
+	TransactionStatus          string
+	GrossAmount                string
+	FraudStatus                string
+	PaymentType                string
+	Currency                   string
 }
 
 type PaymentWebhookResult struct {

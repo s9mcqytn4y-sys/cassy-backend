@@ -125,3 +125,21 @@ func TestCanTransitionPaymentStatus_NoRegression(t *testing.T) {
 		t.Error("expected paid -> refunded to be allowed")
 	}
 }
+
+func TestVerifySignatureSeparateSecret(t *testing.T) {
+	const orderID, status, amount = "demo-order-14", "200", "58905.00"
+	sign := func(key string) string {
+		sum := sha512.Sum512([]byte(orderID + status + amount + key))
+		return hex.EncodeToString(sum[:])
+	}
+	client := midtrans.NewClient(&config.Config{MidtransServerKey: "demo-api-key", MidtransSignatureSecretKey: "demo-signature-secret"})
+	if !client.VerifySignature(orderID, status, amount, sign("demo-signature-secret")) {
+		t.Fatal("expected the configured signature secret to be accepted")
+	}
+	if client.VerifySignature(orderID, status, amount, sign("demo-api-key")) {
+		t.Fatal("expected API key to be rejected when there is a separate signature secret")
+	}
+	if midtrans.NewClient(nil).VerifySignature(orderID, status, amount, sign("")) {
+		t.Fatal("expected empty verification credentials to fail closed")
+	}
+}
