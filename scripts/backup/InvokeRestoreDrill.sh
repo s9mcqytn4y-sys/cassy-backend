@@ -10,6 +10,7 @@
 #   ./scripts/backup/InvokeRestoreDrill.sh >> /var/log/cassy/restore-drill.log 2>&1
 # Optional: BACKUP_OBJECT (default latest), SOURCE_CONTAINER (default CassyPostgresProd),
 #           SOURCE_DB (default DB_NAME or cassy_prod), PG_IMAGE (default postgres:18-alpine)
+#           MIGRATION_IMAGE (optional pinned candidate image to upgrade a historical backup)
 # ==============================================================================
 set -euo pipefail
 umask 077
@@ -101,6 +102,20 @@ docker exec "${DRILL_CONTAINER}" pg_isready -q -U cassy_migrator -d "${DRILL_DB}
 BACKUP_OBJECT="${BACKUP_OBJECT:-latest}" DB_CONTAINER="${DRILL_CONTAINER}" DB_NAME="${DRILL_DB}" \
   DB_MIGRATOR_USER=cassy_migrator APP_ENV=drill \
   "${SCRIPT_DIR}/RestoreFromR2.sh"
+
+if [[ -n "${MIGRATION_IMAGE:-}" ]]; then
+  # Legacy backups retain mycaffe_* grants until migration 065 performs the role cutover.
+  # Upgrade only the disposable target; never change the source database or guess runtime grants.
+  echo "[DRILL] Applying candidate migrations from ${MIGRATION_IMAGE}..."
+  migration_password="$(docker exec "${DRILL_CONTAINER}" printenv DB_MIGRATOR_PASSWORD)"
+  app_password="$(docker exec "${DRILL_CONTAINER}" printenv DB_APP_PASSWORD)"
+  docker run --rm --network "container:${DRILL_CONTAINER}" \
+    -e APP_ENV=drill \
+    -e "DATABASE_URL=postgres://cassy_migrator:${migration_password}@127.0.0.1:5432/${DRILL_DB}?sslmode=disable" \
+    -e DB_APP_USER=cassy_app -e "DB_APP_PASSWORD=${app_password}" \
+    --entrypoint /app/cassy-migrate "${MIGRATION_IMAGE}" -action=up
+  unset migration_password app_password
+fi
 
 q() { # container, user, db, sql
   docker exec "$1" psql -X -q -t -A -v ON_ERROR_STOP=1 -U "$2" -d "$3" -c "$4"
