@@ -62,8 +62,8 @@ s3() { aws --endpoint-url "${R2_ENDPOINT}" s3 "$@"; }
 
 OBJECT="${BACKUP_OBJECT}"
 if [[ "${OBJECT}" == "latest" ]]; then
-  # Names embed a sortable UTC timestamp, so the last name is the newest backup.
-  OBJECT="hourly/$(s3 ls "${BASE}/hourly/" | awk '{print $4}' | grep '\.dump\.gpg$' | sort | tail -n 1)"
+  # Sort by R2 modification time: a database rename changes the filename prefix.
+  OBJECT="hourly/$(s3 ls "${BASE}/hourly/" | awk '$4 ~ /\.dump\.gpg$/ {print $1, $2, $4}' | sort | tail -n 1 | awk '{print $3}')"
   if [[ "${OBJECT}" == "hourly/" ]]; then
     echo "[RESTORE ERROR] No backup found under ${BASE}/hourly/." >&2
     exit 1
