@@ -4,13 +4,89 @@ import (
 	"bufio"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/pkg/redispool"
 )
+
+func TestLoginFailureLimiterAtomicAttempts(t *testing.T) {
+	for _, mode := range []string{"memory", "unavailable_redis", "shared_redis"} {
+		t.Run(mode, func(t *testing.T) {
+			now := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
+			first := newLoginFailureLimiter(10, 10*time.Minute)
+			first.pool = nil
+			first.now = func() time.Time { return now }
+			second := first
+			if mode == "unavailable_redis" {
+				first.pool = redispool.New("127.0.0.1:1")
+				first.pool.Close()
+			}
+			if mode == "shared_redis" {
+				addr := os.Getenv("TEST_REDIS_ADDR")
+				if addr == "" {
+					if os.Getenv("TEST_APP_DATABASE_URL") != "" {
+						t.Fatal("the full integration suite requires TEST_REDIS_ADDR")
+					}
+					t.Skip("TEST_REDIS_ADDR is required for the Redis integration case")
+				}
+				first.pool = redispool.New(addr)
+				t.Cleanup(first.pool.Close)
+				first.prefix += uuid.NewString() + ":"
+				second = newLoginFailureLimiter(10, 10*time.Minute)
+				second.pool = redispool.New(addr)
+				t.Cleanup(second.pool.Close)
+				second.prefix, second.now = first.prefix, first.now
+				// A successful EVAL is required so an unavailable Redis cannot pass via fallback.
+				if allowed, ok := first.redisTryRecord("probe", now); !ok || !allowed {
+					t.Fatal("Redis atomic admission unavailable")
+				}
+			}
+			var accepted atomic.Int32
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			for i := 0; i < 40; i++ {
+				limiter := first
+				if i%2 == 1 {
+					limiter = second
+				}
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					if limiter.TryRecord("guest") {
+						accepted.Add(1)
+					}
+				}()
+			}
+			close(start)
+			wg.Wait()
+			if got := accepted.Load(); got != 10 {
+				t.Fatalf("40 concurrent attempts admitted %d, want exactly 10", got)
+			}
+			if mode == "shared_redis" {
+				if count, ok := first.redisCount("guest", now); !ok || count != 10 {
+					t.Fatalf("Redis must record all 10 admissions, got %d (available %v)", count, ok)
+				}
+			}
+			if !first.Blocked("guest") || !second.Blocked("guest") {
+				t.Fatal("both instances must observe the exhausted window")
+			}
+			if !first.TryRecord("another-guest") {
+				t.Fatal("guest limits must be independent")
+			}
+			now = now.Add(10*time.Minute + time.Second)
+			if !first.TryRecord("guest") {
+				t.Fatal("guest must recover after the window")
+			}
+		})
+	}
+}
 
 func TestLoginFailureLimiterSlidingWindow(t *testing.T) {
 	now := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)

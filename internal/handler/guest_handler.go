@@ -167,11 +167,10 @@ func (h *GuestHandler) Session(c *gin.Context) {
 func (h *GuestHandler) CreateOrder(c *gin.Context) {
 	g := currentGuest(c)
 	key := g.SessionID.String()
-	if h.ordersPerGuest.Blocked(key) {
+	if !h.ordersPerGuest.TryRecord(key) {
 		authError(c, http.StatusTooManyRequests, "TOO_MANY_REQUESTS", "Terlalu banyak percobaan pesanan. Coba lagi beberapa menit lagi.")
 		return
 	}
-	h.ordersPerGuest.RecordFailure(key)
 	var in service.GuestOrderInput
 	if !bindJSON(c, &in) {
 		return

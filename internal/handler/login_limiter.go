@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/pkg/redispool"
 )
 
@@ -55,10 +56,55 @@ func (l *loginFailureLimiter) RecordFailure(ip string) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.recordLocked(ip, now)
+}
+
+// TryRecord atomically admits and records one action, including when instances share Redis.
+func (l *loginFailureLimiter) TryRecord(key string) bool {
+	now := l.now()
+	if l.pool != nil {
+		if allowed, ok := l.redisTryRecord(key, now); ok {
+			if allowed {
+				l.mu.Lock()
+				l.recordLocked(key, now)
+				l.mu.Unlock()
+			}
+			return allowed
+		}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.prune(key)) >= l.limit {
+		return false
+	}
+	l.recordLocked(key, now)
+	return true
+}
+
+// recordLocked mirrors accepted actions for the in-memory fallback; the caller holds mu.
+func (l *loginFailureLimiter) recordLocked(ip string, now time.Time) {
 	l.failures[ip] = append(l.prune(ip), now)
 	if len(l.failures) > 10000 {
 		l.sweep()
 	}
+}
+
+func (l *loginFailureLimiter) redisTryRecord(key string, now time.Time) (bool, bool) {
+	const script = `
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[2]) then return 0 end
+redis.call('ZADD', KEYS[1], ARGV[3], ARGV[4])
+redis.call('PEXPIRE', KEYS[1], ARGV[5])
+return 1`
+	cmd := redispool.Encode("EVAL", script, "1", l.prefix+key,
+		strconv.FormatInt(now.Add(-l.window).UnixNano(), 10), strconv.Itoa(l.limit),
+		strconv.FormatInt(now.UnixNano(), 10), uuid.NewString(),
+		strconv.FormatInt(l.window.Milliseconds(), 10))
+	lines, ok := l.pool.Pipeline(cmd, 1)
+	if !ok || len(lines) != 1 || (lines[0] != ":0" && lines[0] != ":1") {
+		return false, false
+	}
+	return lines[0] == ":1", true
 }
 
 func (l *loginFailureLimiter) prune(ip string) []time.Time {
