@@ -170,6 +170,13 @@ func TestTabLifecycleIntegration(t *testing.T) {
 			t.Fatalf("empty open tab must have total 0, got %d", res.Order.TotalAmount)
 		}
 		activeTabID = res.Order.ID.String()
+		detail := call(http.MethodGet, "/pos/tabs/"+activeTabID, cashierToken, nil)
+		var emptyTab struct {
+			Rounds json.RawMessage `json:"rounds"`
+		}
+		if err := json.Unmarshal(detail.Body.Bytes(), &emptyTab); err != nil || detail.Code != http.StatusOK || string(emptyTab.Rounds) != "[]" {
+			t.Fatalf("empty tab must expose an empty rounds array: status=%d rounds=%s error=%v", detail.Code, emptyTab.Rounds, err)
+		}
 	})
 
 	// 3. Attempting to open duplicate tab on tblNumber (case-insensitive normalized) returns 409 TAB_LABEL_IN_USE
