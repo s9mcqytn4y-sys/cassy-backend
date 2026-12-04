@@ -102,6 +102,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
       postgres:
         image: postgres:18-alpine
         env:
@@ -253,6 +262,7 @@ jobs:
 
       - name: Verify Direct TCP Login, RLS & Transactional Order/Payment/Auth Services Connected as cassy_app
         env:
+          TEST_REDIS_ADDR: localhost:6379
           TEST_APP_DATABASE_URL: postgres://cassy_app:cassy_app_password@localhost:55432/cassy_test?sslmode=disable
           TEST_MIGRATOR_DATABASE_URL: postgres://cassy_migrator:cassy_migrator_password@localhost:55432/cassy_test?sslmode=disable
         run: |
