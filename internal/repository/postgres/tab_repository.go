@@ -164,7 +164,7 @@ func (r *TabRepository) ListRoundsByOrder(ctx context.Context, tx *sqlx.Tx, stor
 	if tx == nil {
 		return nil, ErrNilTransaction
 	}
-	var rounds []domain.OrderRound
+	rounds := make([]domain.OrderRound, 0)
 	query := `
 		SELECT id, store_id, order_id, round_number, status, idempotency_key, request_hash,
 		       submitted_by_user_id, submitted_at, notes, created_at, updated_at
