@@ -24,7 +24,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -p 2 \
     -o /build/cassy-migrate ./cmd/migrate
 
 # Stage 2: Minimal runtime image
-FROM alpine:3.24
+FROM alpine:3.25
 
 RUN apk add --no-cache ca-certificates tzdata curl \
     && adduser -D -u 10001 cassy
