@@ -43,17 +43,18 @@ runs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq podman
         fi
-        export DOCKER_CONFIG
-        DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/registry.XXXXXX")"
-        echo "DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
-        printf '%s' "$REGISTRY_TOKEN" | podman login --authfile "$DOCKER_CONFIG/config.json" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+        registry_home="$(mktemp -d "$RUNNER_TEMP/registry.XXXXXX")"
+        printf 'registry-home=%s\n' "$registry_home" >> "$GITHUB_OUTPUT"
+        install -d -m 700 "$registry_home/.docker"
+        authfile="$registry_home/.docker/config.json"
+        printf '%s' "$REGISTRY_TOKEN" | podman login --compat-auth-file "$authfile" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
         image="$IMAGE_NAME:sha-${GITHUB_SHA:0:7}"
         podman build --format oci --label "org.opencontainers.image.revision=$GITHUB_SHA" \
           --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
           -t "$image" -f "$CONTAINERFILE" "$BUILD_CONTEXT"
         archive="$RUNNER_TEMP/cassy-image.tar"
         podman save --format oci-archive --output "$archive" "$image"
-        podman push --authfile "$DOCKER_CONFIG/config.json" --digestfile "$RUNNER_TEMP/cassy-digest" "$image"
+        podman push --authfile "$authfile" --digestfile "$RUNNER_TEMP/cassy-digest" "$image"
         {
           printf 'digest=%s\n' "$(cat "$RUNNER_TEMP/cassy-digest")"
           printf 'archive=%s\n' "$archive"
@@ -69,12 +70,18 @@ runs:
     - name: Attest build provenance
       id: provenance
       uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+      env:
+        HOME: ${{ steps.push.outputs.registry-home }}
+        DOCKER_CONFIG: ${{ steps.push.outputs.registry-home }}/.docker
       with:
         subject-name: ${{ inputs.image }}
         subject-digest: ${{ steps.push.outputs.digest }}
         push-to-registry: true
     - name: Attest the SPDX SBOM
       uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+      env:
+        HOME: ${{ steps.push.outputs.registry-home }}
+        DOCKER_CONFIG: ${{ steps.push.outputs.registry-home }}/.docker
       with:
         subject-name: ${{ inputs.image }}
         subject-digest: ${{ steps.push.outputs.digest }}
@@ -86,6 +93,7 @@ runs:
         IMAGE_NAME: ${{ inputs.image }}
         DIGEST: ${{ steps.push.outputs.digest }}
         MINOR_TAG: ${{ inputs.minor-tag }}
+        REGISTRY_HOME: ${{ steps.push.outputs.registry-home }}
       run: |
         set -euo pipefail
         image="$IMAGE_NAME:sha-${GITHUB_SHA:0:7}"
@@ -104,8 +112,15 @@ runs:
           tags+=("$GITHUB_REF_NAME")
         fi
         for tag in "${tags[@]}"; do
-          podman push --authfile "$DOCKER_CONFIG/config.json" --digestfile "$RUNNER_TEMP/alias-digest" \
+          podman push --authfile "$REGISTRY_HOME/.docker/config.json" --digestfile "$RUNNER_TEMP/alias-digest" \
             "$image" "docker://$IMAGE_NAME:$tag"
           test "$(cat "$RUNNER_TEMP/alias-digest")" = "$DIGEST"
         done
         printf 'Image: `%s@%s`\n' "$IMAGE_NAME" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+    - name: Remove temporary registry credentials
+      if: always() && steps.push.outputs.registry-home != ''
+      shell: bash
+      env:
+        REGISTRY_HOME: ${{ steps.push.outputs.registry-home }}
+      run: |
+        rm -f -- "$REGISTRY_HOME/.docker/config.json"
