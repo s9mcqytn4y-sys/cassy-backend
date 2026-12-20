@@ -17,161 +17,503 @@ import (
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/pkg/midtrans"
 )
 
-func setupTestWebhookRouter(serverKey string) *gin.Engine {
-	gin.SetMode(gin.TestMode)
-	r := gin.New()
-	cfg := &config.Config{
-		MidtransServerKey:    serverKey,
-		MidtransIsProduction: false,
-	}
-	client := midtrans.NewClient(cfg)
-	webhookHandler := handler.NewMidtransHandler(client, nil)
+const testMidtransWebhookPath = "/api/v1/payments/midtrans/webhook"
 
-	r.POST("/api/v1/payments/midtrans/webhook", webhookHandler.HandleWebhook)
+// The API credential and webhook signature credential must be
+// configured independently.
+func setupTestWebhookRouter(
+	serverKey string,
+	signatureSecretKey string,
+) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+
+	cfg := &config.Config{
+		MidtransServerKey:          serverKey,
+		MidtransSignatureSecretKey: signatureSecretKey,
+		MidtransIsProduction:       false,
+	}
+
+	client := midtrans.NewClient(cfg)
+	webhook := handler.NewMidtransHandler(client, nil)
+
+	r := gin.New()
+
+	r.POST(
+		testMidtransWebhookPath,
+		webhook.HandleWebhook,
+	)
+
 	return r
 }
 
-func computeSignature(orderID, statusCode, grossAmount, serverKey string) string {
-	raw := orderID + statusCode + grossAmount + serverKey
-	hasher := sha512.New()
-	hasher.Write([]byte(raw))
-	return hex.EncodeToString(hasher.Sum(nil))
+// computeSignature preserves the original amount representation.
+// Example: "25000.00" must not be normalized before verification.
+func computeSignature(
+	orderID string,
+	statusCode string,
+	grossAmount string,
+	signatureSecretKey string,
+) string {
+	raw := orderID +
+		statusCode +
+		grossAmount +
+		signatureSecretKey
+
+	sum := sha512.Sum512([]byte(raw))
+
+	return hex.EncodeToString(sum[:])
 }
 
+// TestMidtransWebhookEdgeCases checks request validation,
+// signature verification, monetary input validation,
+// payload boundaries, and unavailable persistence.
+//
+// A nil payment service deliberately prevents durable processing.
+// Valid notifications must not receive a successful acknowledgement.
 func TestMidtransWebhookEdgeCases(t *testing.T) {
-	serverKey := "SB-Mid-server-test-webhook-key-123"
-	r := setupTestWebhookRouter(serverKey)
+	const (
+		serverKey = "synthetic-midtrans-api-key"
 
-	// 1. Oversized body (>64 KB) must fail with 413 Payload Too Large
-	hugePayload := strings.Repeat("A", 70*1024)
-	reqHuge, _ := http.NewRequest(http.MethodPost, "/api/v1/payments/midtrans/webhook", strings.NewReader(hugePayload))
-	reqHuge.Header.Set("Content-Type", "application/json")
-	wHuge := httptest.NewRecorder()
-	r.ServeHTTP(wHuge, reqHuge)
-	if wHuge.Code != http.StatusRequestEntityTooLarge {
-		t.Errorf("expected 413 Request Entity Too Large for oversized payload, got %d", wHuge.Code)
-	}
+		signatureSecretKey = "synthetic-midtrans-signature-secret"
 
-	// 2. Malformed JSON must fail with 400 Bad Request
-	reqBadJSON, _ := http.NewRequest(http.MethodPost, "/api/v1/payments/midtrans/webhook", strings.NewReader("{invalid-json"))
-	reqBadJSON.Header.Set("Content-Type", "application/json")
-	wBadJSON := httptest.NewRecorder()
-	r.ServeHTTP(wBadJSON, reqBadJSON)
-	if wBadJSON.Code != http.StatusBadRequest {
-		t.Errorf("expected 400 Bad Request for malformed json, got %d", wBadJSON.Code)
-	}
+		wrongSecretKey = "synthetic-unrelated-signature-secret"
 
-	// 3. Invalid order_id length (< 3 chars) must fail with 400 Bad Request
-	payloadInvalidOrderID := map[string]string{
-		"order_id":           "x",
-		"status_code":        "200",
-		"gross_amount":       "10000.00",
-		"signature_key":      "fake-sig",
-		"transaction_status": "settlement",
-	}
-	bodyInvalidOrderID, _ := json.Marshal(payloadInvalidOrderID)
-	reqInvalidOrderID, _ := http.NewRequest(http.MethodPost, "/api/v1/payments/midtrans/webhook", bytes.NewBuffer(bodyInvalidOrderID))
-	reqInvalidOrderID.Header.Set("Content-Type", "application/json")
-	wInvalidOrderID := httptest.NewRecorder()
-	r.ServeHTTP(wInvalidOrderID, reqInvalidOrderID)
-	if wInvalidOrderID.Code != http.StatusBadRequest {
-		t.Errorf("expected 400 Bad Request for short order_id, got %d", wInvalidOrderID.Code)
-	}
+		maxBodyBytes = 64 << 10
 
-	// 4. Invalid signature must fail with 401 Unauthorized
-	validOrderID := uuid.New().String()
-	payloadInvalidSig := map[string]string{
-		"order_id":           validOrderID,
-		"status_code":        "200",
-		"gross_amount":       "10000.00",
-		"signature_key":      "invalid-computed-signature-hash",
-		"transaction_status": "settlement",
-	}
-	bodyInvalidSig, _ := json.Marshal(payloadInvalidSig)
-	reqInvalidSig, _ := http.NewRequest(http.MethodPost, "/api/v1/payments/midtrans/webhook", bytes.NewBuffer(bodyInvalidSig))
-	reqInvalidSig.Header.Set("Content-Type", "application/json")
-	wInvalidSig := httptest.NewRecorder()
-	r.ServeHTTP(wInvalidSig, reqInvalidSig)
-	if wInvalidSig.Code != http.StatusUnauthorized {
-		t.Errorf("expected 401 Unauthorized for invalid signature, got %d", wInvalidSig.Code)
+		statusCode  = "200"
+		grossAmount = "25000.00"
+	)
+
+	r := setupTestWebhookRouter(
+		serverKey,
+		signatureSecretKey,
+	)
+
+	orderID := uuid.NewString()
+
+	payload := func(
+		id string,
+		code string,
+		amount string,
+		secret string,
+	) map[string]string {
+		return map[string]string{
+			"order_id":           id,
+			"status_code":        code,
+			"gross_amount":       amount,
+			"transaction_status": "settlement",
+			"currency":           "IDR",
+			"signature_key": computeSignature(
+				id,
+				code,
+				amount,
+				secret,
+			),
+		}
 	}
 
-	// 5. Fractional cents in gross_amount must fail with 400 Bad Request even with valid signature
-	fractionalGross := "25000.50"
-	sigFractional := computeSignature(validOrderID, "200", fractionalGross, serverKey)
-	payloadFractional := map[string]string{
-		"order_id":           validOrderID,
-		"status_code":        "200",
-		"gross_amount":       fractionalGross,
-		"signature_key":      sigFractional,
-		"transaction_status": "settlement",
-		"currency":           "IDR",
-	}
-	bodyFractional, _ := json.Marshal(payloadFractional)
-	reqFractional, _ := http.NewRequest(http.MethodPost, "/api/v1/payments/midtrans/webhook", bytes.NewBuffer(bodyFractional))
-	reqFractional.Header.Set("Content-Type", "application/json")
-	wFractional := httptest.NewRecorder()
-	r.ServeHTTP(wFractional, reqFractional)
-	if wFractional.Code != http.StatusBadRequest {
-		t.Errorf("expected 400 Bad Request for fractional IDR gross_amount, got %d", wFractional.Code)
+	marshal := func(
+		t *testing.T,
+		body any,
+	) []byte {
+		t.Helper()
+
+		data, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("encode webhook payload: %v", err)
+		}
+
+		return data
 	}
 
-	// 6. Valid signature but no durable database persistence yet must return 503 with Retry-After header
-	statusCode := "200"
-	grossAmount := "25000.00"
-	validSig := computeSignature(validOrderID, statusCode, grossAmount, serverKey)
+	post := func(
+		t *testing.T,
+		body []byte,
+	) *httptest.ResponseRecorder {
+		t.Helper()
 
-	payloadValid := map[string]string{
-		"order_id":           validOrderID,
-		"status_code":        statusCode,
-		"gross_amount":       grossAmount,
-		"signature_key":      validSig,
-		"transaction_status": "settlement",
-		"currency":           "IDR",
-	}
-	bodyValid, _ := json.Marshal(payloadValid)
-	reqValid, _ := http.NewRequest(http.MethodPost, "/api/v1/payments/midtrans/webhook", bytes.NewBuffer(bodyValid))
-	reqValid.Header.Set("Content-Type", "application/json")
-	wValid := httptest.NewRecorder()
-	r.ServeHTTP(wValid, reqValid)
+		req := httptest.NewRequestWithContext(
+			t.Context(),
+			http.MethodPost,
+			testMidtransWebhookPath,
+			bytes.NewReader(body),
+		)
 
-	if wValid.Code != http.StatusServiceUnavailable {
-		t.Errorf("expected 503 Service Unavailable when durable DB persistence is uncommitted, got %d", wValid.Code)
+		req.Header.Set("Content-Type", "application/json")
+
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		return rec
 	}
-	if wValid.Header().Get("Retry-After") != "60" {
-		t.Errorf("expected Retry-After header to be '60', got %q", wValid.Header().Get("Retry-After"))
+
+	requireStatus := func(
+		t *testing.T,
+		rec *httptest.ResponseRecorder,
+		want int,
+	) {
+		t.Helper()
+
+		if rec.Code != want {
+			t.Fatalf(
+				"HTTP status=%d, want=%d",
+				rec.Code,
+				want,
+			)
+		}
+
+		for _, secret := range []string{
+			serverKey,
+			signatureSecretKey,
+			wrongSecretKey,
+		} {
+			if strings.Contains(rec.Body.String(), secret) {
+				t.Fatal("webhook response leaked a credential")
+			}
+		}
 	}
+
+	validPayload := func() map[string]string {
+		return payload(
+			orderID,
+			statusCode,
+			grossAmount,
+			signatureSecretKey,
+		)
+	}
+
+	t.Run("PayloadSizeBoundary", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			size int
+			want int
+		}{
+			{
+				name: "below_limit",
+				size: maxBodyBytes - 1,
+				want: http.StatusServiceUnavailable,
+			},
+			{
+				name: "exact_limit",
+				size: maxBodyBytes,
+				want: http.StatusServiceUnavailable,
+			},
+			{
+				name: "above_limit",
+				size: maxBodyBytes + 1,
+				want: http.StatusRequestEntityTooLarge,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				body := validPayload()
+				body["future_field"] = ""
+
+				base := marshal(t, body)
+				padding := tc.size - len(base)
+
+				if padding < 0 {
+					t.Fatal("invalid size-boundary fixture")
+				}
+
+				body["future_field"] = strings.Repeat(
+					"A",
+					padding,
+				)
+
+				data := marshal(t, body)
+
+				if len(data) != tc.size {
+					t.Fatalf(
+						"payload size=%d, want=%d",
+						len(data),
+						tc.size,
+					)
+				}
+
+				requireStatus(t, post(t, data), tc.want)
+			})
+		}
+	})
+
+	t.Run("MalformedJSON", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+		}{
+			{"empty", ""},
+			{"malformed", "{invalid-json"},
+			{"truncated", `{"order_id":`},
+			{"invalid_array", `[]`},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				requireStatus(
+					t,
+					post(t, []byte(tc.body)),
+					http.StatusBadRequest,
+				)
+			})
+		}
+	})
+
+	t.Run("InvalidOrderID", func(t *testing.T) {
+		for _, invalidID := range []string{
+			"",
+			"x",
+			"xy",
+		} {
+			body := payload(
+				invalidID,
+				statusCode,
+				grossAmount,
+				signatureSecretKey,
+			)
+
+			requireStatus(
+				t,
+				post(t, marshal(t, body)),
+				http.StatusBadRequest,
+			)
+		}
+	})
+
+	t.Run("InvalidSignature", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			signature string
+		}{
+			{
+				name:      "malformed_signature",
+				signature: "invalid-signature",
+			},
+			{
+				name:      "incorrect_sha512_digest",
+				signature: strings.Repeat("0", 128),
+			},
+			{
+				name: "unrelated_signature_secret",
+				signature: computeSignature(
+					orderID,
+					statusCode,
+					grossAmount,
+					wrongSecretKey,
+				),
+			},
+			{
+				name: "api_server_key_is_not_signature_secret",
+				signature: computeSignature(
+					orderID,
+					statusCode,
+					grossAmount,
+					serverKey,
+				),
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				body := validPayload()
+				body["signature_key"] = tc.signature
+
+				requireStatus(
+					t,
+					post(t, marshal(t, body)),
+					http.StatusUnauthorized,
+				)
+			})
+		}
+	})
+
+	t.Run("TamperedSignedFields", func(t *testing.T) {
+		cases := []struct {
+			field string
+			value string
+		}{
+			{"order_id", uuid.NewString()},
+			{"status_code", "201"},
+			{"gross_amount", "99000.00"},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.field, func(t *testing.T) {
+				body := validPayload()
+
+				// Modify a signed field without recomputing the signature.
+				body[tc.field] = tc.value
+
+				requireStatus(
+					t,
+					post(t, marshal(t, body)),
+					http.StatusUnauthorized,
+				)
+			})
+		}
+	})
+
+	t.Run("RejectsInvalidMonetaryValues", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			amount string
+		}{
+			{"fractional_rupiah", "25000.50"},
+			{"negative_amount", "-25000.00"},
+			{"non_numeric", "invalid"},
+			{"integer_overflow", "9223372036854775808.00"},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				body := payload(
+					orderID,
+					statusCode,
+					tc.amount,
+					signatureSecretKey,
+				)
+
+				requireStatus(
+					t,
+					post(t, marshal(t, body)),
+					http.StatusBadRequest,
+				)
+			})
+		}
+	})
+
+	t.Run("UnknownProviderFieldsAreForwardCompatible", func(t *testing.T) {
+		body := validPayload()
+
+		body["future_provider_field"] = "future-value"
+
+		rec := post(t, marshal(t, body))
+
+		requireStatus(
+			t,
+			rec,
+			http.StatusServiceUnavailable,
+		)
+
+		if got := rec.Header().Get("Retry-After"); got != "60" {
+			t.Fatalf("Retry-After=%q, want=60", got)
+		}
+	})
+
+	t.Run("ValidSignatureWithoutPersistenceFailsClosed", func(t *testing.T) {
+		data := marshal(t, validPayload())
+
+		for i := 0; i < 2; i++ {
+			rec := post(t, data)
+
+			requireStatus(
+				t,
+				rec,
+				http.StatusServiceUnavailable,
+			)
+
+			if got := rec.Header().Get("Retry-After"); got != "60" {
+				t.Fatalf(
+					"attempt %d: Retry-After=%q, want=60",
+					i+1,
+					got,
+				)
+			}
+		}
+	})
 }
 
 func TestHealthHandler_LivenessAndReadiness(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+
 	r := gin.New()
 
-	devHealth := handler.NewHealthHandler("Cassy POS Backend", "development")
-	prodHealthNoDB := handler.NewHealthHandler("Cassy POS Backend", "production")
+	const serviceName = "Cassy POS Backend"
 
-	r.GET("/dev/health/live", devHealth.Liveness)
-	r.GET("/dev/health/ready", devHealth.Check)
-	r.GET("/prod/health/ready", prodHealthNoDB.Check)
-
-	reqLive, _ := http.NewRequest(http.MethodGet, "/dev/health/live", nil)
-	wLive := httptest.NewRecorder()
-	r.ServeHTTP(wLive, reqLive)
-	if wLive.Code != http.StatusOK {
-		t.Errorf("expected 200 OK for /dev/health/live, got %d", wLive.Code)
+	environments := []struct {
+		name      string
+		readiness int
+	}{
+		{
+			name:      "development",
+			readiness: http.StatusOK,
+		},
+		{
+			name:      "staging",
+			readiness: http.StatusServiceUnavailable,
+		},
+		{
+			name:      "production",
+			readiness: http.StatusServiceUnavailable,
+		},
 	}
 
-	reqDevReady, _ := http.NewRequest(http.MethodGet, "/dev/health/ready", nil)
-	wDevReady := httptest.NewRecorder()
-	r.ServeHTTP(wDevReady, reqDevReady)
-	if wDevReady.Code != http.StatusOK {
-		t.Errorf("expected 200 OK for /dev/health/ready without DB in dev, got %d", wDevReady.Code)
+	for _, env := range environments {
+		h := handler.NewHealthHandler(
+			serviceName,
+			env.name,
+		)
+
+		r.GET(
+			"/"+env.name+"/health/live",
+			h.Liveness,
+		)
+
+		r.GET(
+			"/"+env.name+"/health/ready",
+			h.Check,
+		)
 	}
 
-	reqProdReady, _ := http.NewRequest(http.MethodGet, "/prod/health/ready", nil)
-	wProdReady := httptest.NewRecorder()
-	r.ServeHTTP(wProdReady, reqProdReady)
-	if wProdReady.Code != http.StatusServiceUnavailable {
-		t.Errorf("expected 503 Service Unavailable for /prod/health/ready when DB is nil in production, got %d", wProdReady.Code)
+	for _, env := range environments {
+		t.Run(env.name, func(t *testing.T) {
+			cases := []struct {
+				name string
+				path string
+				want int
+			}{
+				{
+					name: "liveness",
+					path: "/" + env.name + "/health/live",
+					want: http.StatusOK,
+				},
+				{
+					name: "readiness_without_database",
+					path: "/" + env.name + "/health/ready",
+					want: env.readiness,
+				},
+			}
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					req := httptest.NewRequestWithContext(
+						t.Context(),
+						http.MethodGet,
+						tc.path,
+						nil,
+					)
+
+					rec := httptest.NewRecorder()
+					r.ServeHTTP(rec, req)
+
+					if rec.Code != tc.want {
+						t.Fatalf(
+							"HTTP status=%d, want=%d",
+							rec.Code,
+							tc.want,
+						)
+					}
+
+					if !json.Valid(rec.Body.Bytes()) {
+						t.Fatal("health response must contain valid JSON")
+					}
+
+					if !strings.HasPrefix(
+						rec.Header().Get("Content-Type"),
+						"application/json",
+					) {
+						t.Fatal("health response must use application/json")
+					}
+				})
+			}
+		})
 	}
 }

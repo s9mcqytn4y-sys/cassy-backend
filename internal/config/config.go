@@ -402,7 +402,7 @@ func ValidateConfig(cfg *Config) error {
 			return errors.New("[SECURITY FAIL-CLOSED] production requires MIDTRANS_IS_PRODUCTION=true")
 		}
 		if cfg.MidtransServerKey == "" || strings.HasPrefix(cfg.MidtransServerKey, "SB-") || containsPlaceholderPattern(cfg.MidtransServerKey) {
-			return errors.New("[SECURITY FAIL-CLOSED] production cannot run with empty, placeholder, or sandbox Midtrans server key")
+			return errors.New("[SECURITY FAIL-CLOSED] production cannot run with empty, placeholder, or sandbox MIDTRANS_SERVER_KEY")
 		}
 		if strings.HasPrefix(cfg.MidtransClientKey, "SB-") || (cfg.MidtransClientKey != "" && containsPlaceholderPattern(cfg.MidtransClientKey)) {
 			return errors.New("[SECURITY FAIL-CLOSED] production cannot run with placeholder or sandbox Midtrans client key")
@@ -429,10 +429,10 @@ func ValidateConfig(cfg *Config) error {
 			}
 			parsed, err := url.Parse(origin)
 			if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
-				return fmt.Errorf("[SECURITY FAIL-CLOSED] invalid production origin %q: must be a valid https URL", origin)
+				return fmt.Errorf("[SECURITY FAIL-CLOSED] invalid ALLOWED_ORIGINS entry %q: must be a valid https URL", origin)
 			}
 			if strings.EqualFold(parsed.Hostname(), "localhost") || parsed.Hostname() == "127.0.0.1" {
-				return fmt.Errorf("[SECURITY FAIL-CLOSED] localhost origin %q is forbidden in production", origin)
+				return fmt.Errorf("[SECURITY FAIL-CLOSED] localhost origin %q is forbidden in production ALLOWED_ORIGINS", origin)
 			}
 		}
 	}
@@ -469,7 +469,7 @@ func validateWhatsAppConfig(cfg *Config) error {
 		if err != nil || u.Scheme == "" || u.Host == "" {
 			return errors.New("WHATSAPP_DRIVER=bridge requires a valid absolute WHATSAPP_BRIDGE_URL")
 		}
-		if len(cfg.WhatsAppBridgeToken) < 32 {
+		if len(strings.TrimSpace(cfg.WhatsAppBridgeToken)) < 32 {
 			return errors.New("WHATSAPP_DRIVER=bridge requires WHATSAPP_BRIDGE_TOKEN of at least 32 characters")
 		}
 		if cfg.AppEnv == "production" && containsPlaceholderPattern(cfg.WhatsAppBridgeToken) {

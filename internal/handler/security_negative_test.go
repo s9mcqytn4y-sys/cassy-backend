@@ -115,7 +115,7 @@ func TestSecurityNegativeRejectsBeforeService(t *testing.T) {
 // computed for one gross_amount is rejected when an attacker alters gross_amount.
 func TestMidtransWebhookAmountTamperSignatureRejected(t *testing.T) {
 	serverKey := "SB-Mid-server-security-negative-key"
-	r := setupTestWebhookRouter(serverKey)
+	r := setupTestWebhookRouter(serverKey, serverKey)
 	orderID := uuid.New().String()
 
 	// Signature generated for Rp 50.000, but payload claims Rp 100.

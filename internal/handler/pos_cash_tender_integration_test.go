@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,309 +18,789 @@ import (
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/config"
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/domain"
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/handler"
+	"github.com/s9mcqytn4y-sys/cassy-backend/internal/pkg/auth"
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/pkg/database"
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/pkg/rbac"
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/repository/postgres"
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/service"
 )
 
-// TestPOSCashTenderIntegration tests Iteration 4b-2: Cash Tender in POS,
-// binding active shift to orders, recording cash_movements ('sale'),
-// returning open_drawer flag, and enforcing fail-closed 409 NO_OPEN_SHIFT.
+// TestPOSCashTenderIntegration verifies cash tender, shift binding,
+// atomic cash movements, payment idempotency, non-cash settlement,
+// and X-report reconciliation on an isolated tenant.
 func TestPOSCashTenderIntegration(t *testing.T) {
 	dsn := strings.TrimSpace(os.Getenv("TEST_APP_DATABASE_URL"))
-	if dsn == "" {
-		t.Skip("TEST_APP_DATABASE_URL not set; skipping POS cash tender integration test")
+	migratorDSN := strings.TrimSpace(os.Getenv("TEST_MIGRATOR_DATABASE_URL"))
+
+	if dsn == "" || migratorDSN == "" {
+		t.Skip("TEST_APP_DATABASE_URL and TEST_MIGRATOR_DATABASE_URL required")
 	}
-	db, err := database.NewPostgresDB(&config.Config{DatabaseURL: dsn})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+
+	db, err := database.NewPostgresDB(&config.Config{
+		DatabaseURL: dsn,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
 
-	gin.SetMode(gin.TestMode)
-	authSvc := service.NewAuthService(db, postgres.NewAuthRepository(), "integration-test-jwt-secret-at-least-32-chars", service.AuthPolicy{
-		AccessTokenTTL: 15 * time.Minute, RefreshTokenTTL: 12 * time.Hour, SessionIdleTimeout: 2 * time.Hour,
-		MaxSessions: 3, PINMaxFailures: 5, PINLockout: 15 * time.Minute, MaxConcurrentHashes: 8,
+	migratorDB, err := database.NewPostgresDB(&config.Config{
+		DatabaseURL: migratorDSN,
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = migratorDB.Close() })
+
+	const (
+		ownerPIN     = "739164"
+		cashierPIN   = "628395"
+		productPrice = int64(24000)
+		openingFloat = int64(150000)
+		cashTendered = int64(50000)
+	)
+
+	suffix := uuid.NewString()[:8]
+	slug := "cash-tender-" + suffix
+	ownerEmail := "owner." + suffix + "@example.test"
+	cashierEmail := "cashier." + suffix + "@example.test"
+
+	storeID, _, err := service.BootstrapStore(
+		ctx,
+		migratorDB,
+		service.BootstrapStoreInput{
+			Slug:       slug,
+			StoreName:  "Kafe Uji Kas",
+			OwnerName:  "Owner Test",
+			OwnerEmail: ownerEmail,
+			PIN:        ownerPIN,
+		},
+	)
+	if err != nil {
+		t.Fatalf("bootstrap store: %v", err)
+	}
+
+	if _, err := migratorDB.ExecContext(ctx, `UPDATE stores SET enabled_payment_methods = '["cash", "static_qris"]'::jsonb
+		WHERE id = $1`, storeID); err != nil {
+		t.Fatalf("enable cash and static QRIS for the fixture: %v", err)
+	}
+
+	inStore := func(fn func(*sqlx.Tx) error) {
+		t.Helper()
+
+		if err := database.WithTenantTx(ctx, db, storeID, fn); err != nil {
+			t.Fatalf("tenant transaction: %v", err)
+		}
+	}
+
+	cashierID := uuid.New()
+	productID := uuid.New()
+	variantID := uuid.New()
+
+	pinHash, err := auth.HashPIN(cashierPIN)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create independent cashier and catalog fixtures.
+	inStore(func(tx *sqlx.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO users (
+				id, store_id, email, full_name,
+				role, pin_hash, is_active, pin_set_at
+			)
+			VALUES (
+				$1, $2, $3, 'Kasir Test',
+				'cashier', $4, true, NOW()
+			)
+		`, cashierID, storeID, cashierEmail, pinHash); err != nil {
+			return err
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO products (
+				id, store_id, name,
+				base_price, is_available, track_stock
+			)
+			VALUES ($1, $2, 'Latte Test', $3, true, false)
+		`, productID, storeID, productPrice); err != nil {
+			return err
+		}
+
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO product_variants (
+				id, store_id, product_id,
+				name, price, is_default
+			)
+			VALUES ($1, $2, $3, 'Reguler', $4, true)
+		`, variantID, storeID, productID, productPrice)
+
+		return err
+	})
+
+	gin.SetMode(gin.TestMode)
+
+	authSvc := service.NewAuthService(
+		db,
+		postgres.NewAuthRepository(),
+		uuid.NewString()+uuid.NewString(),
+		service.AuthPolicy{
+			AccessTokenTTL:      15 * time.Minute,
+			RefreshTokenTTL:     12 * time.Hour,
+			SessionIdleTimeout:  2 * time.Hour,
+			MaxSessions:         3,
+			PINMaxFailures:      5,
+			PINLockout:          15 * time.Minute,
+			MaxConcurrentHashes: 8,
+		},
+	)
+
 	ah := handler.NewAuthHandler(authSvc)
-	ah.DefaultStoreSlug = "central-cafe"
 
 	orderRepo := postgres.NewOrderRepository()
 	paymentRepo := postgres.NewPaymentRepository()
 	shiftRepo := postgres.NewShiftRepository()
 
 	orderSvc := service.NewOrderService(db, orderRepo)
-	paymentSvc := service.NewPaymentService(db, paymentRepo, orderRepo, nil, service.WithShiftRepository(shiftRepo))
-	settingsSvc := service.NewSettingsService(db)
-	shiftSvc := service.NewShiftService(db)
 
-	pos := handler.NewPOSHandler(orderSvc, paymentSvc, settingsSvc)
-	sh := handler.NewShiftHandler(shiftSvc)
+	paymentSvc := service.NewPaymentService(
+		db,
+		paymentRepo,
+		orderRepo,
+		nil,
+		service.WithShiftRepository(shiftRepo),
+	)
+
+	pos := handler.NewPOSHandler(
+		orderSvc,
+		paymentSvc,
+		service.NewSettingsService(db),
+	)
+
+	sh := handler.NewShiftHandler(
+		service.NewShiftService(db),
+	)
+
+	const (
+		loginPath  = "/api/v1/auth/staff/login"
+		drawerPath = "/api/v1/pos/drawers"
+		shiftPath  = "/api/v1/pos/shifts"
+		orderPath  = "/api/v1/pos/orders"
+	)
 
 	r := gin.New()
-	r.POST("/login", ah.Login)
 
-	// Drawer & Shift routes
-	r.POST("/pos/drawers", ah.RequirePermission(rbac.CashDrawerManage), sh.CreateDrawer)
-	r.POST("/pos/shifts", ah.RequirePermission(rbac.ShiftOpen), sh.OpenShift)
-	r.GET("/pos/shifts/:id/x-report", ah.RequireStaff(), sh.GetXReport)
+	r.POST(loginPath, ah.Login)
 
-	// POS Order & Payment routes
-	r.POST("/pos/orders", ah.RequirePermission(rbac.OrderPOSCreate), pos.CreateOrder)
-	r.POST("/pos/orders/:id/payments", ah.RequireStaff(), pos.InitiatePayment)
+	r.POST(
+		drawerPath,
+		ah.RequirePermission(rbac.CashDrawerManage),
+		sh.CreateDrawer,
+	)
 
-	call := func(method, path, token string, body any) *httptest.ResponseRecorder {
+	r.POST(
+		shiftPath,
+		ah.RequirePermission(rbac.ShiftOpen),
+		sh.OpenShift,
+	)
+
+	r.GET(
+		shiftPath+"/:id/x-report",
+		ah.RequireStaff(),
+		sh.GetXReport,
+	)
+
+	r.POST(
+		shiftPath+"/:id/force-close",
+		ah.RequirePermission(rbac.ShiftForceClose),
+		sh.ForceCloseShift,
+	)
+
+	r.POST(
+		orderPath,
+		ah.RequirePermission(rbac.OrderPOSCreate),
+		pos.CreateOrder,
+	)
+
+	r.POST(
+		orderPath+"/:id/payments",
+		ah.RequireStaff(),
+		pos.InitiatePayment,
+	)
+
+	newRequest := func(
+		method, path, token string,
+		body any,
+	) *http.Request {
+		t.Helper()
+
 		var buf bytes.Buffer
+
 		if body != nil {
-			_ = json.NewEncoder(&buf).Encode(body)
+			if err := json.NewEncoder(&buf).Encode(body); err != nil {
+				t.Fatalf("encode request: %v", err)
+			}
 		}
-		req := httptest.NewRequest(method, path, &buf)
+
+		req := httptest.NewRequest(method, path, &buf).
+			WithContext(ctx)
+
 		req.Header.Set("Content-Type", "application/json")
+
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
+
+		return req
+	}
+
+	serve := func(req *http.Request) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
 		return w
 	}
 
-	login := func(email string) string {
-		w := call(http.MethodPost, "/login", "", map[string]string{"email": email, "pin": "482913"})
-		if w.Code != http.StatusOK {
-			t.Fatalf("login %s failed: %d %s", email, w.Code, w.Body.String())
+	call := func(
+		method, path, token string,
+		body any,
+	) *httptest.ResponseRecorder {
+		t.Helper()
+
+		return serve(newRequest(method, path, token, body))
+	}
+
+	decode := func(res *httptest.ResponseRecorder, dst any) {
+		t.Helper()
+
+		if err := json.Unmarshal(res.Body.Bytes(), dst); err != nil {
+			t.Fatalf("decode response: %v", err)
 		}
-		var out struct {
+	}
+
+	expect := func(
+		res *httptest.ResponseRecorder,
+		status int,
+		code string,
+	) {
+		t.Helper()
+
+		if res.Code != status {
+			t.Fatalf("status = %d, want %d", res.Code, status)
+		}
+
+		if code != "" {
+			var body struct {
+				Code string `json:"code"`
+			}
+
+			decode(res, &body)
+
+			if body.Code != code {
+				t.Fatalf("code = %q, want %q", body.Code, code)
+			}
+		}
+	}
+
+	login := func(email, pin string) string {
+		t.Helper()
+
+		res := call(http.MethodPost, loginPath, "", map[string]string{
+			"store_slug": slug,
+			"email":      email,
+			"pin":        pin,
+		})
+
+		expect(res, http.StatusOK, "")
+
+		var session struct {
 			AccessToken string `json:"access_token"`
 		}
-		_ = json.Unmarshal(w.Body.Bytes(), &out)
-		return out.AccessToken
+
+		decode(res, &session)
+
+		if session.AccessToken == "" {
+			t.Fatal("login returned empty access token")
+		}
+
+		return session.AccessToken
 	}
 
-	ownerToken := login("abdulaziz543333@gmail.com")
-	cashierToken := login("cashier.central@mycaffe.local")
+	expectCount := func(want int, query string, args ...any) {
+		t.Helper()
 
-	// 1. Create a dedicated drawer for this integration test
-	drawerName := "Laci POS Tender " + uuid.NewString()[:8]
-	wDrawer := call(http.MethodPost, "/pos/drawers", ownerToken, map[string]any{
-		"name":       drawerName,
-		"is_default": false,
-	})
-	if wDrawer.Code != http.StatusCreated {
-		t.Fatalf("create drawer failed: %d %s", wDrawer.Code, wDrawer.Body.String())
+		var got int
+
+		inStore(func(tx *sqlx.Tx) error {
+			return tx.GetContext(ctx, &got, query, args...)
+		})
+
+		if got != want {
+			t.Fatalf("persisted count = %d, want %d", got, want)
+		}
 	}
+
+	expectPayments := func(orderID uuid.UUID, want int) {
+		t.Helper()
+
+		expectCount(want, `
+			SELECT COUNT(*)
+			FROM payments
+			WHERE store_id = $1
+			  AND order_id = $2
+		`, storeID, orderID)
+	}
+
+	expectMovements := func(orderID uuid.UUID, want int) {
+		t.Helper()
+
+		expectCount(want, `
+			SELECT COUNT(*)
+			FROM cash_movements
+			WHERE store_id = $1
+			  AND order_id = $2
+		`, storeID, orderID)
+	}
+
+	ownerToken := login(ownerEmail, ownerPIN)
+	cashierToken := login(cashierEmail, cashierPIN)
+
+	// 1. Create an isolated cash drawer.
+	res := call(
+		http.MethodPost,
+		drawerPath,
+		ownerToken,
+		map[string]any{
+			"name":       "Laci Test " + suffix,
+			"is_default": false,
+		},
+	)
+
+	expect(res, http.StatusCreated, "")
+
 	var drawer domain.CashDrawer
-	_ = json.Unmarshal(wDrawer.Body.Bytes(), &drawer)
+	decode(res, &drawer)
 
-	// 2. Create POS order for classic iced latte (24,000 + 5% service (1,200) + 10% tax (2,520) = 27,720 IDR)
-	latteProdID := "d0000001-0000-4000-8000-000000000001"
-	createOrder := func(tableNum string) string {
-		wOrder := call(http.MethodPost, "/pos/orders", cashierToken, map[string]any{
-			"idempotency_key": "pos-cash-ord-" + uuid.NewString()[:8],
-			"table_number":    tableNum,
-			"customer_name":   "Budi Cashier POS",
-			"order_type":      "dine_in",
-			"items": []map[string]any{
-				{
-					"product_id": latteProdID,
-					"quantity":   1,
-					"modifiers": []map[string]any{
-						{"option_id": "20000001-0000-4000-8000-000000000001", "quantity": 1},
-						{"option_id": "20000003-0000-4000-8000-000000000003", "quantity": 1},
+	if drawer.ID == uuid.Nil {
+		t.Fatal("drawer has empty ID")
+	}
+
+	createOrder := func() domain.Order {
+		t.Helper()
+
+		res := call(
+			http.MethodPost,
+			orderPath,
+			cashierToken,
+			map[string]any{
+				"idempotency_key": uuid.NewString(),
+				"order_type":      "takeaway",
+				"customer_name":   "Pelanggan Test",
+				"items": []map[string]any{
+					{
+						"product_id": productID,
+						"variant_id": variantID,
+						"quantity":   1,
 					},
 				},
 			},
-		})
-		if wOrder.Code != http.StatusCreated {
-			t.Fatalf("create order failed: %d %s", wOrder.Code, wOrder.Body.String())
-		}
-		var ordRes struct {
+		)
+
+		expect(res, http.StatusCreated, "")
+
+		var body struct {
 			Order domain.Order `json:"order"`
 		}
-		_ = json.Unmarshal(wOrder.Body.Bytes(), &ordRes)
-		return ordRes.Order.ID.String()
+
+		decode(res, &body)
+
+		if body.Order.ID == uuid.Nil ||
+			body.Order.SubtotalAmount != productPrice ||
+			body.Order.TotalAmount <= 0 ||
+			body.Order.TotalAmount > cashTendered {
+			t.Fatal("unexpected order price or identity")
+		}
+
+		return body.Order
 	}
 
-	orderID1 := createOrder("Meja 10")
-
-	// 3. Strict Fail-Closed: Attempting cash tender on this drawer before opening shift must return 409 NO_OPEN_SHIFT
-	t.Run("FailClosed_NoOpenShift_Returns409", func(t *testing.T) {
-		wPay := call(http.MethodPost, "/pos/orders/"+orderID1+"/payments", cashierToken, map[string]any{
-			"idempotency_key":      "pay-noshift-" + uuid.NewString()[:8],
-			"method":               "cash",
-			"cash_tendered_amount": 50000,
-			"drawer_id":            drawer.ID.String(),
-		})
-		if wPay.Code != http.StatusConflict {
-			t.Fatalf("expected 409 Conflict for cash tender without open shift, got %d %s", wPay.Code, wPay.Body.String())
-		}
-		if !strings.Contains(wPay.Body.String(), "NO_OPEN_SHIFT") {
-			t.Errorf("expected error code NO_OPEN_SHIFT, got %s", wPay.Body.String())
-		}
-	})
-
-	// 4. Open shift on drawer with float 150,000
-	wOpenShift := call(http.MethodPost, "/pos/shifts", cashierToken, map[string]any{
-		"drawer_id":     drawer.ID.String(),
-		"opening_float": 150000,
-	})
-	if wOpenShift.Code != http.StatusCreated {
-		t.Fatalf("open shift failed: %d %s", wOpenShift.Code, wOpenShift.Body.String())
+	paymentPath := func(orderID uuid.UUID) string {
+		return orderPath + "/" + orderID.String() + "/payments"
 	}
-	var openShiftRes service.OpenShiftResult
-	_ = json.Unmarshal(wOpenShift.Body.Bytes(), &openShiftRes)
-	if openShiftRes.Shift == nil || openShiftRes.Shift.ID == uuid.Nil {
-		t.Fatalf("empty shift returned from open shift: %s", wOpenShift.Body.String())
+
+	cashBody := func(key string, amount int64) map[string]any {
+		return map[string]any{
+			"idempotency_key":      key,
+			"method":               "cash",
+			"cash_tendered_amount": amount,
+			"drawer_id":            drawer.ID.String(),
+		}
 	}
-	shift := *openShiftRes.Shift
 
-	// 5. Insufficient cash tendered returns 400 INVALID_PAYMENT
-	t.Run("InsufficientCashTendered_Returns400", func(t *testing.T) {
-		wPay := call(http.MethodPost, "/pos/orders/"+orderID1+"/payments", cashierToken, map[string]any{
-			"idempotency_key":      "pay-under-" + uuid.NewString()[:8],
-			"method":               "cash",
-			"cash_tendered_amount": 10000, // order total is 27720
-			"drawer_id":            drawer.ID.String(),
-		})
-		if wPay.Code != http.StatusBadRequest {
-			t.Fatalf("expected 400 Bad Request for under-tender, got %d %s", wPay.Code, wPay.Body.String())
+	payCash := func(
+		orderID uuid.UUID,
+		key string,
+		amount int64,
+	) *httptest.ResponseRecorder {
+		t.Helper()
+
+		return call(
+			http.MethodPost,
+			paymentPath(orderID),
+			cashierToken,
+			cashBody(key, amount),
+		)
+	}
+
+	order := createOrder()
+
+	// 2. Fail closed without an open shift.
+	expect(
+		payCash(order.ID, uuid.NewString(), cashTendered),
+		http.StatusConflict,
+		"NO_OPEN_SHIFT",
+	)
+
+	expectPayments(order.ID, 0)
+	expectMovements(order.ID, 0)
+
+	// 3. Open the cashier shift.
+	res = call(
+		http.MethodPost,
+		shiftPath,
+		cashierToken,
+		map[string]any{
+			"drawer_id":     drawer.ID.String(),
+			"opening_float": openingFloat,
+		},
+	)
+
+	expect(res, http.StatusCreated, "")
+
+	var opened service.OpenShiftResult
+	decode(res, &opened)
+
+	if opened.Shift == nil ||
+		opened.Shift.ID == uuid.Nil ||
+		opened.Shift.StoreID != storeID {
+		t.Fatal("invalid shift returned")
+	}
+
+	shift := *opened.Shift
+
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(
+			context.Background(),
+			10*time.Second,
+		)
+		defer cleanupCancel()
+
+		req := httptest.NewRequest(
+			http.MethodPost,
+			shiftPath+"/"+shift.ID.String()+"/force-close",
+			strings.NewReader(`{"reason":"Integration test cleanup"}`),
+		).WithContext(cleanupCtx)
+
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+ownerToken)
+
+		res := serve(req)
+
+		if res.Code < 200 || res.Code >= 300 {
+			t.Errorf("shift cleanup failed: status=%d", res.Code)
 		}
 	})
 
-	// 6. Successful cash tender: cash_tendered 50,000 IDR -> change 22,280 IDR, open_drawer true
-	payIdemKey := "pay-cash-ok-" + uuid.NewString()[:8]
-	t.Run("SuccessfulCashTender_RecordsSale_BindsShift_ReturnsOpenDrawer", func(t *testing.T) {
-		wPay := call(http.MethodPost, "/pos/orders/"+orderID1+"/payments", cashierToken, map[string]any{
-			"idempotency_key":      payIdemKey,
-			"method":               "cash",
-			"cash_tendered_amount": 50000,
-			"drawer_id":            drawer.ID.String(),
-		})
-		if wPay.Code != http.StatusOK {
-			t.Fatalf("cash tender failed: %d %s", wPay.Code, wPay.Body.String())
+	// 4. Insufficient tender must not mutate payment or cash ledger.
+	expect(
+		payCash(
+			order.ID,
+			uuid.NewString(),
+			order.TotalAmount-1,
+		),
+		http.StatusBadRequest,
+		"",
+	)
+
+	expectPayments(order.ID, 0)
+	expectMovements(order.ID, 0)
+
+	// 5. Concurrent submission of the same idempotent payment.
+	payKey := uuid.NewString()
+
+	type paymentResponse struct {
+		OpenDrawer         bool           `json:"open_drawer"`
+		IsIdempotentReplay bool           `json:"is_idempotent_replay"`
+		Payment            domain.Payment `json:"payment"`
+		Order              domain.Order   `json:"order"`
+	}
+
+	requests := []*http.Request{
+		newRequest(
+			http.MethodPost,
+			paymentPath(order.ID),
+			cashierToken,
+			cashBody(payKey, cashTendered),
+		),
+		newRequest(
+			http.MethodPost,
+			paymentPath(order.ID),
+			cashierToken,
+			cashBody(payKey, cashTendered),
+		),
+	}
+
+	results := make([]*httptest.ResponseRecorder, len(requests))
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+
+	for i, req := range requests {
+		wg.Add(1)
+
+		go func(i int, req *http.Request) {
+			defer wg.Done()
+
+			<-start
+
+			results[i] = serve(req)
+		}(i, req)
+	}
+
+	close(start)
+	wg.Wait()
+
+	var paymentID uuid.UUID
+	fresh, replays := 0, 0
+
+	for _, res := range results {
+		expect(res, http.StatusOK, "")
+
+		var body paymentResponse
+		decode(res, &body)
+
+		if body.Payment.ID == uuid.Nil ||
+			body.Payment.Method != domain.PaymentMethodCash ||
+			body.Payment.Status != domain.PaymentStatusPaid {
+			t.Fatal("invalid paid cash response")
 		}
 
-		var res struct {
-			OpenDrawer bool                `json:"open_drawer"`
-			Payment    domain.Payment      `json:"payment"`
-			Order      domain.Order        `json:"order"`
-			Split      domain.PaymentSplit `json:"split"`
-		}
-		_ = json.Unmarshal(wPay.Body.Bytes(), &res)
-
-		if !res.OpenDrawer {
-			t.Errorf("expected open_drawer=true on cash tender")
-		}
-		if res.Payment.Method != domain.PaymentMethodCash || res.Payment.Status != domain.PaymentStatusPaid {
-			t.Fatalf("unexpected payment status: %+v", res.Payment)
-		}
-		if res.Payment.CashTenderedAmount != 50000 || res.Payment.ChangeGivenAmount != (50000-res.Order.TotalAmount) {
-			t.Fatalf("unexpected tender calculation: tendered=%d change=%d total=%d",
-				res.Payment.CashTenderedAmount, res.Payment.ChangeGivenAmount, res.Order.TotalAmount)
-		}
-		if res.Order.ShiftID == nil || *res.Order.ShiftID != shift.ID {
-			t.Fatalf("expected order.ShiftID=%s, got %v", shift.ID, res.Order.ShiftID)
+		if body.Order.ID != order.ID ||
+			body.Order.TotalAmount != order.TotalAmount {
+			t.Fatal("payment changed order identity or total")
 		}
 
-		// Verify cash movement in database via tenant transaction
-		var movement domain.CashMovement
-		query := `
-			SELECT id, store_id, shift_id, movement_type, amount, actor_id, order_id, payment_id
-			FROM cash_movements
-			WHERE store_id = $1 AND shift_id = $2 AND movement_type = 'sale' AND payment_id = $3
-		`
-		err := database.WithTenantTx(context.Background(), db, shift.StoreID, func(tx *sqlx.Tx) error {
-			return tx.GetContext(context.Background(), &movement, query, shift.StoreID, shift.ID, res.Payment.ID)
-		})
-		if err != nil {
-			t.Fatalf("failed to query cash_movements for payment: %v", err)
+		if body.Payment.CashTenderedAmount != cashTendered ||
+			body.Payment.ChangeGivenAmount != cashTendered-order.TotalAmount {
+			t.Fatal("incorrect cash tender or change")
 		}
-		if movement.Amount != res.Order.TotalAmount {
-			t.Errorf("expected cash movement amount %d, got %d", res.Order.TotalAmount, movement.Amount)
-		}
-	})
 
-	// 7. Idempotent replay of the exact cash tender request returns open_drawer: true
-	t.Run("IdempotentReplay_ReturnsOpenDrawer", func(t *testing.T) {
-		wReplay := call(http.MethodPost, "/pos/orders/"+orderID1+"/payments", cashierToken, map[string]any{
-			"idempotency_key":      payIdemKey,
-			"method":               "cash",
-			"cash_tendered_amount": 50000,
-			"drawer_id":            drawer.ID.String(),
-		})
-		if wReplay.Code != http.StatusOK {
-			t.Fatalf("idempotent replay failed: %d %s", wReplay.Code, wReplay.Body.String())
+		if body.Order.ShiftID == nil ||
+			*body.Order.ShiftID != shift.ID {
+			t.Fatal("paid order is not bound to the active shift")
 		}
-		var replayRes struct {
-			IsIdempotentReplay bool `json:"is_idempotent_replay"`
-			OpenDrawer         bool `json:"open_drawer"`
-		}
-		_ = json.Unmarshal(wReplay.Body.Bytes(), &replayRes)
-		if !replayRes.IsIdempotentReplay {
-			t.Errorf("expected is_idempotent_replay=true")
-		}
-		if !replayRes.OpenDrawer {
-			t.Errorf("expected open_drawer=true on replay")
-		}
-	})
 
-	// 8. Static QRIS settlement binds shift_id but does NOT create a cash movement
-	t.Run("StaticQRISTender_BindsShift_NoCashMovement", func(t *testing.T) {
-		orderID2 := createOrder("Meja 11")
-		wStatic := call(http.MethodPost, "/pos/orders/"+orderID2+"/payments", cashierToken, map[string]any{
-			"idempotency_key":    "pay-static-" + uuid.NewString()[:8],
+		if !body.OpenDrawer {
+			t.Fatal("cash payment must return open_drawer=true")
+		}
+
+		if paymentID == uuid.Nil {
+			paymentID = body.Payment.ID
+		} else if body.Payment.ID != paymentID {
+			t.Fatal("concurrent replay returned a different payment ID")
+		}
+
+		if body.IsIdempotentReplay {
+			replays++
+		} else {
+			fresh++
+		}
+	}
+
+	if fresh != 1 || replays != 1 {
+		t.Fatalf(
+			"fresh payments=%d, replays=%d; want 1 and 1",
+			fresh,
+			replays,
+		)
+	}
+
+	expectPayments(order.ID, 1)
+	expectMovements(order.ID, 1)
+
+	// 6. Verify persisted cash movement and accounting identity.
+	expectCount(1, `
+		SELECT COUNT(*)
+		FROM cash_movements
+		WHERE store_id = $1
+		  AND shift_id = $2
+		  AND order_id = $3
+		  AND payment_id = $4
+		  AND actor_id = $5
+		  AND movement_type = 'sale'
+		  AND amount = $6
+	`,
+		storeID,
+		shift.ID,
+		order.ID,
+		paymentID,
+		cashierID,
+		order.TotalAmount,
+	)
+
+	expectCount(1, `
+		SELECT COUNT(*)
+		FROM orders
+		WHERE store_id = $1
+		  AND id = $2
+		  AND shift_id = $3
+		  AND payment_status = 'paid'
+	`, storeID, order.ID, shift.ID)
+
+	// 7. Repeated retry must return the original payment.
+	res = payCash(order.ID, payKey, cashTendered)
+	expect(res, http.StatusOK, "")
+
+	var replay paymentResponse
+	decode(res, &replay)
+
+	if !replay.IsIdempotentReplay ||
+		replay.Payment.ID != paymentID ||
+		!replay.OpenDrawer {
+		t.Fatal("invalid idempotent replay response")
+	}
+
+	expectPayments(order.ID, 1)
+	expectMovements(order.ID, 1)
+
+	// Reusing an idempotency key with a different payload must fail.
+	expect(
+		payCash(order.ID, payKey, cashTendered+10000),
+		http.StatusConflict,
+		"",
+	)
+
+	expectPayments(order.ID, 1)
+	expectMovements(order.ID, 1)
+
+	// 8. Static QRIS settlement does not increase physical cash.
+	staticOrder := createOrder()
+
+	res = call(
+		http.MethodPost,
+		paymentPath(staticOrder.ID),
+		cashierToken,
+		map[string]any{
+			"idempotency_key":    uuid.NewString(),
 			"method":             "static_qris",
-			"reconciliation_ref": "RRN-POS-STATIC-001",
+			"reconciliation_ref": "RRN-" + suffix,
 			"drawer_id":          drawer.ID.String(),
-		})
-		if wStatic.Code != http.StatusOK {
-			t.Fatalf("static qris tender failed: %d %s", wStatic.Code, wStatic.Body.String())
-		}
-		var staticRes struct {
-			OpenDrawer bool           `json:"open_drawer"`
-			Order      domain.Order   `json:"order"`
-			Payment    domain.Payment `json:"payment"`
-		}
-		_ = json.Unmarshal(wStatic.Body.Bytes(), &staticRes)
-		if staticRes.OpenDrawer {
-			t.Errorf("expected open_drawer=false for non-cash static QRIS")
-		}
-		if staticRes.Order.ShiftID == nil || *staticRes.Order.ShiftID != shift.ID {
-			t.Errorf("expected order to bind to shift %s, got %v", shift.ID, staticRes.Order.ShiftID)
-		}
+		},
+	)
 
-		// Ensure NO cash_movements row exists for static QRIS
-		var staticMvCount int
-		err := database.WithTenantTx(context.Background(), db, shift.StoreID, func(tx *sqlx.Tx) error {
-			return tx.GetContext(context.Background(), &staticMvCount, `SELECT COUNT(*) FROM cash_movements WHERE payment_id = $1`, staticRes.Payment.ID)
-		})
-		if err != nil {
-			t.Fatalf("query cash_movements failed: %v", err)
-		}
-		if staticMvCount != 0 {
-			t.Errorf("static QRIS must not create physical cash_movements, got %d", staticMvCount)
-		}
+	expect(res, http.StatusOK, "")
+
+	var staticPayment paymentResponse
+	decode(res, &staticPayment)
+
+	if staticPayment.Payment.ID == uuid.Nil ||
+		staticPayment.Payment.Status != domain.PaymentStatusPaid ||
+		string(staticPayment.Payment.Method) != "static_qris" {
+		t.Fatal("invalid static QRIS payment")
+	}
+
+	if staticPayment.OpenDrawer {
+		t.Fatal("static QRIS must not open the cash drawer")
+	}
+
+	if staticPayment.Order.ShiftID == nil ||
+		*staticPayment.Order.ShiftID != shift.ID {
+		t.Fatal("static QRIS order must be bound to the shift")
+	}
+
+	expectPayments(staticOrder.ID, 1)
+	expectMovements(staticOrder.ID, 0)
+
+	expectCount(1, `
+		SELECT COUNT(*)
+		FROM orders
+		WHERE store_id = $1
+		  AND id = $2
+		  AND shift_id = $3
+		  AND payment_status = 'paid'
+	`, storeID, staticOrder.ID, shift.ID)
+
+	// 9. Verify the actual cash sales ledger.
+	var cashSales int64
+
+	inStore(func(tx *sqlx.Tx) error {
+		return tx.GetContext(ctx, &cashSales, `
+			SELECT COALESCE(SUM(amount), 0)
+			FROM cash_movements
+			WHERE store_id = $1
+			  AND shift_id = $2
+			  AND movement_type = 'sale'
+		`, storeID, shift.ID)
 	})
 
-	// 9. Owner inspects X-Report: expected_cash correctly includes starting float (150,000) + cash sale (27,720) = 177,720 IDR
-	t.Run("XReport_ReflectsCashSaleInExpectedCash", func(t *testing.T) {
-		wX := call(http.MethodGet, "/pos/shifts/"+shift.ID.String()+"/x-report", ownerToken, nil)
-		if wX.Code != http.StatusOK {
-			t.Fatalf("get x-report failed: %d %s", wX.Code, wX.Body.String())
-		}
-		var xReport domain.XReport
-		_ = json.Unmarshal(wX.Body.Bytes(), &xReport)
+	if cashSales != order.TotalAmount {
+		t.Fatalf(
+			"persisted cash sales = %d, want %d",
+			cashSales,
+			order.TotalAmount,
+		)
+	}
 
-		expectedTotal := int64(150000 + 27720)
-		if xReport.ExpectedCash == nil || *xReport.ExpectedCash != expectedTotal {
-			var gotVal any = "nil"
-			if xReport.ExpectedCash != nil {
-				gotVal = *xReport.ExpectedCash
-			}
-			t.Errorf("expected expected_cash=%d, got %v", expectedTotal, gotVal)
-		}
-		if xReport.Summary.CashSales != 27720 {
-			t.Errorf("expected cash_sales=27720 in summary, got %+v", xReport.Summary)
-		}
-	})
+	expectCount(1, `
+		SELECT COUNT(*)
+		FROM cash_movements
+		WHERE store_id = $1
+		  AND shift_id = $2
+		  AND movement_type = 'sale'
+	`, storeID, shift.ID)
+
+	// 10. Owner X-report must reconcile with the cash ledger.
+	reportPath := shiftPath + "/" + shift.ID.String() + "/x-report"
+
+	res = call(http.MethodGet, reportPath, ownerToken, nil)
+	expect(res, http.StatusOK, "")
+
+	var report domain.XReport
+	decode(res, &report)
+
+	expectedCash := openingFloat + cashSales
+
+	if report.ExpectedCash == nil ||
+		*report.ExpectedCash != expectedCash {
+		t.Fatalf(
+			"expected_cash does not reconcile with %d",
+			expectedCash,
+		)
+	}
+
+	if report.Summary.CashSales != cashSales {
+		t.Fatalf(
+			"reported cash sales = %d, want %d",
+			report.Summary.CashSales,
+			cashSales,
+		)
+	}
+
+	// 11. Cashier blind count must not reveal expected cash.
+	res = call(http.MethodGet, reportPath, cashierToken, nil)
+	expect(res, http.StatusOK, "")
+
+	var blindReport struct {
+		ExpectedCash     *int64 `json:"expected_cash"`
+		ExpectedRedacted bool   `json:"expected_redacted"`
+	}
+
+	decode(res, &blindReport)
+
+	if !blindReport.ExpectedRedacted ||
+		blindReport.ExpectedCash != nil {
+		t.Fatal("cashier can see expected cash before blind count")
+	}
 }

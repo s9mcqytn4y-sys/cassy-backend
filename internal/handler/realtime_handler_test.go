@@ -1,46 +1,224 @@
 package handler_test
 
 import (
+	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/handler"
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/realtime"
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/service"
 )
 
-// /ws accepts only a ticket; bearer tokens and token query parameters are ignored (ADR-003 F3).
+// TestWebSocketRequiresTicket verifies ADR-003 F3:
+// only a valid WebSocket ticket may authorize a connection.
 func TestWebSocketRequiresTicket(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	hub := realtime.NewHub([]string{"http://localhost:3000"})
+
+	const (
+		allowedOrigin = "http://localhost:3000"
+		fakeBearer    = "synthetic.jwt.token"
+		fakeSecret    = "synthetic-ticket-secret"
+	)
+
+	hub := realtime.NewHub([]string{allowedOrigin})
+
 	go hub.Run()
 	t.Cleanup(hub.Shutdown)
-	r := gin.New()
-	r.GET("/ws", handler.NewRealtimeHandler(hub, service.NewRealtimeService(nil)).Connect)
 
-	for name, build := range map[string]func() *http.Request{
-		"no ticket": func() *http.Request { return httptest.NewRequest(http.MethodGet, "/ws", nil) },
-		"bearer header only": func() *http.Request {
-			req := httptest.NewRequest(http.MethodGet, "/ws", nil)
-			req.Header.Set("Authorization", "Bearer some.jwt.token")
-			return req
+	// Invalid tickets must be rejected before database access.
+	realtimeSvc := service.NewRealtimeService(nil)
+	h := handler.NewRealtimeHandler(hub, realtimeSvc)
+
+	r := gin.New()
+	r.GET("/ws", h.Connect)
+
+	server := httptest.NewServer(r)
+	t.Cleanup(server.Close)
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/ws"
+
+	storeID := uuid.NewString()
+	ticketID := uuid.NewString()
+
+	dialer := websocket.Dialer{
+		HandshakeTimeout: 3 * time.Second,
+	}
+
+	ticketQuery := func(ticket string) string {
+		return url.Values{
+			"ticket": []string{ticket},
+		}.Encode()
+	}
+
+	cases := []struct {
+		name    string
+		query   string
+		headers http.Header
+	}{
+		{
+			name: "missing_ticket",
 		},
-		"token query": func() *http.Request { return httptest.NewRequest(http.MethodGet, "/ws?token=some.jwt.token", nil) },
-		"malformed ticket": func() *http.Request {
-			return httptest.NewRequest(http.MethodGet, "/ws?ticket=not-a-ticket", nil)
+		{
+			name:  "empty_ticket",
+			query: "ticket=",
 		},
-		"nil store ticket": func() *http.Request {
-			return httptest.NewRequest(http.MethodGet, "/ws?ticket="+uuid.Nil.String()+"."+uuid.NewString()+".secret", nil)
+		{
+			name: "bearer_header_only",
+			headers: http.Header{
+				"Authorization": []string{"Bearer " + fakeBearer},
+			},
 		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			w := httptest.NewRecorder()
-			r.ServeHTTP(w, build())
-			if w.Code != http.StatusUnauthorized {
-				t.Fatalf("expected 401, got %d: %s", w.Code, w.Body.String())
+		{
+			name:  "legacy_token_query",
+			query: "token=" + fakeBearer,
+		},
+		{
+			name:  "access_token_query",
+			query: "access_token=" + fakeBearer,
+		},
+		{
+			name: "refresh_cookie_only",
+			headers: http.Header{
+				"Cookie": []string{
+					handler.RefreshCookieName + "=" + fakeBearer,
+				},
+			},
+		},
+		{
+			name:  "malformed_ticket",
+			query: ticketQuery("not-a-ticket"),
+		},
+		{
+			name:  "jwt_used_as_ticket",
+			query: ticketQuery(fakeBearer),
+		},
+		{
+			name: "nil_store_id",
+			query: ticketQuery(
+				uuid.Nil.String() + "." + ticketID + "." + fakeSecret,
+			),
+		},
+		{
+			name: "invalid_store_uuid",
+			query: ticketQuery(
+				"invalid-store." + ticketID + "." + fakeSecret,
+			),
+		},
+		{
+			name: "missing_store_id",
+			query: ticketQuery(
+				"." + ticketID + "." + fakeSecret,
+			),
+		},
+		{
+			name: "invalid_ticket_uuid",
+			query: ticketQuery(
+				storeID + ".invalid-ticket." + fakeSecret,
+			),
+		},
+		{
+			name: "missing_ticket_id",
+			query: ticketQuery(
+				storeID + ".." + fakeSecret,
+			),
+		},
+		{
+			name: "empty_secret",
+			query: ticketQuery(
+				storeID + "." + ticketID + ".",
+			),
+		},
+		{
+			name:  "whitespace_ticket",
+			query: ticketQuery("   "),
+		},
+		{
+			name:  "malformed_ticket_with_bearer_fallback",
+			query: ticketQuery("invalid-ticket"),
+			headers: http.Header{
+				"Authorization": []string{"Bearer " + fakeBearer},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(
+				t.Context(),
+				5*time.Second,
+			)
+			defer cancel()
+
+			target := wsURL
+
+			if tc.query != "" {
+				target += "?" + tc.query
+			}
+
+			headers := make(http.Header)
+
+			for key, values := range tc.headers {
+				headers[key] = append([]string(nil), values...)
+			}
+
+			headers.Set("Origin", allowedOrigin)
+
+			conn, resp, err := dialer.DialContext(
+				ctx,
+				target,
+				headers,
+			)
+
+			if conn != nil {
+				_ = conn.Close()
+				t.Fatal("unauthorized WebSocket connection accepted")
+			}
+
+			if resp == nil {
+				t.Fatal("missing HTTP handshake response")
+			}
+			defer resp.Body.Close()
+
+			if !errors.Is(err, websocket.ErrBadHandshake) {
+				t.Fatal("expected rejected WebSocket handshake")
+			}
+
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf(
+					"status=%d, want %d",
+					resp.StatusCode,
+					http.StatusUnauthorized,
+				)
+			}
+
+			if resp.Header.Get("Sec-WebSocket-Accept") != "" {
+				t.Fatal("unauthorized request received upgrade acceptance")
+			}
+
+			body, err := io.ReadAll(
+				io.LimitReader(resp.Body, 64*1024),
+			)
+			if err != nil {
+				t.Fatalf("read handshake response: %v", err)
+			}
+
+			for _, secret := range []string{
+				fakeBearer,
+				fakeSecret,
+			} {
+				if strings.Contains(string(body), secret) {
+					t.Fatal("handshake response leaked credential material")
+				}
 			}
 		})
 	}

@@ -205,7 +205,7 @@ func TestRealtimeIteration5cIntegration(t *testing.T) {
 	}
 
 	// newGuest opens a QR guest session on a new table and returns its cookie.
-	newGuest := func() string {
+	newGuest := func(t *testing.T) string {
 		t.Helper()
 		qr := "rt" + strings.ReplaceAll(uuid.NewString(), "-", "")
 		inStore(centralID, func(tx *sqlx.Tx) error {
@@ -342,18 +342,32 @@ func TestRealtimeIteration5cIntegration(t *testing.T) {
 		}
 	})
 
-	t.Run("GuestSeesOnlyOwnOrderWithMinimalPayload", func(t *testing.T) {
+	openGuestShift := func(t *testing.T) {
+		t.Helper()
 		owner := login("central-cafe", "abdulaziz543333@gmail.com")
+		res := call("POST", "/pos/drawers", owner, "", map[string]any{"name": "Laci RT " + uuid.NewString()[:6]})
 		var drawer domain.CashDrawer
-		_ = json.Unmarshal(call("POST", "/pos/drawers", owner, "", map[string]any{"name": "Laci RT " + uuid.NewString()[:6]}).Body.Bytes(), &drawer)
+		if err := json.Unmarshal(res.Body.Bytes(), &drawer); err != nil || res.Code != http.StatusCreated || drawer.ID == uuid.Nil {
+			t.Fatalf("create realtime test drawer: HTTP %d: %v", res.Code, err)
+		}
+		res = call("POST", "/pos/shifts", owner, "", map[string]any{"drawer_id": drawer.ID, "opening_float": 0})
 		var opened struct {
 			Shift domain.Shift `json:"shift"`
 		}
-		_ = json.Unmarshal(call("POST", "/pos/shifts", owner, "", map[string]any{"drawer_id": drawer.ID, "opening_float": 0}).Body.Bytes(), &opened)
+		if err := json.Unmarshal(res.Body.Bytes(), &opened); err != nil || res.Code != http.StatusCreated || opened.Shift.ID == uuid.Nil {
+			t.Fatalf("open realtime test shift: HTTP %d: %v", res.Code, err)
+		}
 		t.Cleanup(func() {
-			call("POST", fmt.Sprintf("/pos/shifts/%s/force-close", opened.Shift.ID), owner, "", map[string]any{"reason": "Akhir test realtime"})
+			res := call("POST", fmt.Sprintf("/pos/shifts/%s/force-close", opened.Shift.ID), owner, "", map[string]any{"reason": "Akhir test realtime"})
+			if res.Code != http.StatusOK {
+				t.Errorf("close realtime test shift: HTTP %d", res.Code)
+			}
 		})
-		cookie := newGuest()
+	}
+
+	t.Run("GuestSeesOnlyOwnOrderWithMinimalPayload", func(t *testing.T) {
+		openGuestShift(t)
+		cookie := newGuest(t)
 		tk := ticket("/public/guest/ws-ticket", "", cookie)
 		if len(tk.Channels) != 1 || !strings.HasPrefix(tk.Channels[0], realtime.ChannelGuestPrefix) {
 			t.Fatalf("guest must get only its own channel, got %v", tk.Channels)
@@ -422,7 +436,8 @@ func TestRealtimeIteration5cIntegration(t *testing.T) {
 	})
 
 	t.Run("GuestConnectionCapAndEndedSessionCloses", func(t *testing.T) {
-		cookie := newGuest()
+		openGuestShift(t)
+		cookie := newGuest(t)
 		var conns []*websocket.Conn
 		for i := 0; i < realtime.DefaultLimits.PerGuest; i++ {
 			conn, code := dial(ticket("/public/guest/ws-ticket", "", cookie).Ticket, -1)

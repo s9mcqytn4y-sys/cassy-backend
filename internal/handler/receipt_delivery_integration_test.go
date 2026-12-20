@@ -235,6 +235,12 @@ func TestReceiptDeliveryIntegration(t *testing.T) {
 	})
 
 	t.Run("EachChannelUsesItsOwnSender", func(t *testing.T) {
+		// Use a due time safely behind both the app and PostgreSQL clocks.
+		inStore(func(tx *sqlx.Tx) error {
+			_, err := tx.ExecContext(ctx, `UPDATE message_outbox SET next_attempt_at = NOW() - INTERVAL '1 minute'
+				WHERE store_id = $1 AND to_phone = $2 AND status = 'pending'`, storeID, phone)
+			return err
+		})
 		if _, err := messages.DeliverDue(ctx, 1000); err != nil {
 			t.Fatal(err)
 		}

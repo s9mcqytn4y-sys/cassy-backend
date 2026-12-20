@@ -6,7 +6,6 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"testing"
 
@@ -14,51 +13,91 @@ import (
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/domain"
 )
 
-func TestValidateSplitAllocations(t *testing.T) {
+const (
+	testOrderTotal = int64(92000)
+	migrationsDir  = "../../db/migrations"
+)
+
+// splitAllocationFixture returns independent order items and payment splits
+// whose monetary allocations reconcile exactly with the order total.
+func splitAllocationFixture() ([]domain.OrderItem, []domain.PaymentSplit) {
 	item1ID := uuid.New()
 	item2ID := uuid.New()
 
-	orderItems := []domain.OrderItem{
-		{ID: item1ID, Quantity: 2, SubtotalAmount: 50000},
-		{ID: item2ID, Quantity: 1, SubtotalAmount: 30000},
+	items := []domain.OrderItem{
+		{
+			ID:             item1ID,
+			Quantity:       2,
+			SubtotalAmount: 50000,
+		},
+		{
+			ID:             item2ID,
+			Quantity:       1,
+			SubtotalAmount: 30000,
+		},
 	}
-	orderTotal := int64(92000)
 
-	t.Run("valid by_item split allocation passes", func(t *testing.T) {
-		splits := []domain.PaymentSplit{
-			{
-				SplitNumber:         1,
-				SplitMode:           domain.SplitModeByItem,
-				SubtotalAmount:      50000,
-				TaxAmount:           5000,
-				ServiceChargeAmount: 2500,
-				TotalAmount:         57500,
-				PaidAmount:          57500,
-				Status:              domain.SplitBillStatusPaid,
-				Items: []domain.PaymentSplitItem{
-					{OrderItemID: item1ID, Quantity: 2, AllocatedAmount: 50000},
+	splits := []domain.PaymentSplit{
+		{
+			SplitNumber:         1,
+			SplitMode:           domain.SplitModeByItem,
+			SubtotalAmount:      50000,
+			TaxAmount:           5000,
+			ServiceChargeAmount: 2500,
+			TotalAmount:         57500,
+			PaidAmount:          57500,
+			Status:              domain.SplitBillStatusPaid,
+			Items: []domain.PaymentSplitItem{
+				{
+					OrderItemID:     item1ID,
+					Quantity:        2,
+					AllocatedAmount: 50000,
 				},
 			},
-			{
-				SplitNumber:         2,
-				SplitMode:           domain.SplitModeByItem,
-				SubtotalAmount:      30000,
-				TaxAmount:           3000,
-				ServiceChargeAmount: 1500,
-				TotalAmount:         34500,
-				PaidAmount:          0,
-				Status:              domain.SplitBillStatusUnpaid,
-				Items: []domain.PaymentSplitItem{
-					{OrderItemID: item2ID, Quantity: 1, AllocatedAmount: 30000},
+		},
+		{
+			SplitNumber:         2,
+			SplitMode:           domain.SplitModeByItem,
+			SubtotalAmount:      30000,
+			TaxAmount:           3000,
+			ServiceChargeAmount: 1500,
+			TotalAmount:         34500,
+			Status:              domain.SplitBillStatusUnpaid,
+			Items: []domain.PaymentSplitItem{
+				{
+					OrderItemID:     item2ID,
+					Quantity:        1,
+					AllocatedAmount: 30000,
 				},
 			},
-		}
-		if err := domain.ValidateSplitAllocations(orderTotal, orderItems, splits); err != nil {
-			t.Fatalf("expected valid split allocations to pass, got error: %v", err)
+		},
+	}
+
+	return items, splits
+}
+
+func TestValidateSplitAllocations(t *testing.T) {
+	t.Parallel()
+
+	t.Run("accepts valid by-item allocation", func(t *testing.T) {
+		t.Parallel()
+
+		items, splits := splitAllocationFixture()
+
+		if err := domain.ValidateSplitAllocations(
+			testOrderTotal,
+			items,
+			splits,
+		); err != nil {
+			t.Fatalf("valid split allocations rejected: %v", err)
 		}
 	})
 
-	t.Run("mismatched split total sum fails", func(t *testing.T) {
+	t.Run("accepts valid equal allocation", func(t *testing.T) {
+		t.Parallel()
+
+		items, _ := splitAllocationFixture()
+
 		splits := []domain.PaymentSplit{
 			{
 				SplitNumber:         1,
@@ -67,94 +106,337 @@ func TestValidateSplitAllocations(t *testing.T) {
 				TaxAmount:           4000,
 				ServiceChargeAmount: 2000,
 				TotalAmount:         46000,
+				Status:              domain.SplitBillStatusUnpaid,
 			},
 			{
 				SplitNumber:         2,
 				SplitMode:           domain.SplitModeEqual,
 				SubtotalAmount:      40000,
 				TaxAmount:           4000,
-				ServiceChargeAmount: 1000,
-				TotalAmount:         45000,
+				ServiceChargeAmount: 2000,
+				TotalAmount:         46000,
+				Status:              domain.SplitBillStatusUnpaid,
 			},
 		}
-		if err := domain.ValidateSplitAllocations(orderTotal, orderItems, splits); err == nil {
-			t.Fatal("expected error when split total sum does not match orderTotal")
+
+		if err := domain.ValidateSplitAllocations(
+			testOrderTotal,
+			items,
+			splits,
+		); err != nil {
+			t.Fatalf("valid equal allocation rejected: %v", err)
 		}
 	})
 
-	t.Run("over-allocated item quantity across splits fails", func(t *testing.T) {
-		splits := []domain.PaymentSplit{
-			{
-				SplitNumber:         1,
-				SplitMode:           domain.SplitModeByItem,
-				SubtotalAmount:      50000,
-				TaxAmount:           5000,
-				ServiceChargeAmount: 2500,
-				TotalAmount:         57500,
-				Items: []domain.PaymentSplitItem{
-					{OrderItemID: item1ID, Quantity: 2, AllocatedAmount: 50000},
-				},
+	tests := []struct {
+		name   string
+		mutate func([]domain.OrderItem, []domain.PaymentSplit)
+	}{
+		{
+			name: "rejects under-allocated order total",
+			mutate: func(
+				_ []domain.OrderItem,
+				splits []domain.PaymentSplit,
+			) {
+				splits[1].ServiceChargeAmount--
+				splits[1].TotalAmount--
 			},
-			{
-				SplitNumber:         2,
-				SplitMode:           domain.SplitModeByItem,
-				SubtotalAmount:      30000,
-				TaxAmount:           3000,
-				ServiceChargeAmount: 1500,
-				TotalAmount:         34500,
-				Items: []domain.PaymentSplitItem{
-					{OrderItemID: item1ID, Quantity: 1, AllocatedAmount: 30000},
-				},
+		},
+		{
+			name: "rejects over-allocated order total",
+			mutate: func(
+				_ []domain.OrderItem,
+				splits []domain.PaymentSplit,
+			) {
+				splits[1].ServiceChargeAmount++
+				splits[1].TotalAmount++
 			},
-		}
-		if err := domain.ValidateSplitAllocations(orderTotal, orderItems, splits); err == nil {
-			t.Fatal("expected error when item quantity is over-allocated across splits")
-		}
-	})
+		},
+		{
+			name: "rejects over-allocated item quantity",
+			mutate: func(
+				_ []domain.OrderItem,
+				splits []domain.PaymentSplit,
+			) {
+				splits[0].Items[0].Quantity++
+			},
+		},
+		{
+			name: "rejects under-allocated item quantity",
+			mutate: func(
+				_ []domain.OrderItem,
+				splits []domain.PaymentSplit,
+			) {
+				splits[0].Items[0].Quantity--
+			},
+		},
+		{
+			name: "rejects duplicate split number",
+			mutate: func(
+				_ []domain.OrderItem,
+				splits []domain.PaymentSplit,
+			) {
+				splits[1].SplitNumber = splits[0].SplitNumber
+			},
+		},
+		{
+			name: "rejects unknown order item",
+			mutate: func(
+				_ []domain.OrderItem,
+				splits []domain.PaymentSplit,
+			) {
+				splits[1].Items[0].OrderItemID = uuid.New()
+			},
+		},
+		{
+			name: "rejects nil order item identifier",
+			mutate: func(
+				_ []domain.OrderItem,
+				splits []domain.PaymentSplit,
+			) {
+				splits[1].Items[0].OrderItemID = uuid.Nil
+			},
+		},
+		{
+			name: "rejects zero allocated quantity",
+			mutate: func(
+				_ []domain.OrderItem,
+				splits []domain.PaymentSplit,
+			) {
+				splits[1].Items[0].Quantity = 0
+			},
+		},
+		{
+			name: "rejects negative allocated quantity",
+			mutate: func(
+				_ []domain.OrderItem,
+				splits []domain.PaymentSplit,
+			) {
+				splits[1].Items[0].Quantity = -1
+			},
+		},
+		{
+			name: "rejects negative allocated amount",
+			mutate: func(
+				_ []domain.OrderItem,
+				splits []domain.PaymentSplit,
+			) {
+				splits[1].Items[0].AllocatedAmount = -1
+			},
+		},
+		{
+			name: "rejects negative paid amount",
+			mutate: func(
+				_ []domain.OrderItem,
+				splits []domain.PaymentSplit,
+			) {
+				splits[1].PaidAmount = -1
+			},
+		},
+		{
+			name: "rejects paid amount exceeding split total",
+			mutate: func(
+				_ []domain.OrderItem,
+				splits []domain.PaymentSplit,
+			) {
+				splits[0].PaidAmount = splits[0].TotalAmount + 1
+			},
+		},
+		{
+			name: "rejects inconsistent split components",
+			mutate: func(
+				_ []domain.OrderItem,
+				splits []domain.PaymentSplit,
+			) {
+				splits[1].TaxAmount++
+			},
+		},
+		{
+			name: "rejects unsupported split mode",
+			mutate: func(
+				_ []domain.OrderItem,
+				splits []domain.PaymentSplit,
+			) {
+				splits[1].SplitMode = "unsupported"
+			},
+		},
+	}
 
-	t.Run("duplicate split_number fails", func(t *testing.T) {
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			items, splits := splitAllocationFixture()
+
+			tt.mutate(items, splits)
+
+			if err := domain.ValidateSplitAllocations(
+				testOrderTotal,
+				items,
+				splits,
+			); err == nil {
+				t.Fatal("invalid split allocation accepted")
+			}
+		})
+	}
+
+	t.Run("rejects duplicate custom split number", func(t *testing.T) {
+		t.Parallel()
+
+		items, _ := splitAllocationFixture()
+
 		splits := []domain.PaymentSplit{
 			{
 				SplitNumber:    1,
 				SplitMode:      domain.SplitModeCustomAmount,
 				SubtotalAmount: 46000,
 				TotalAmount:    46000,
+				Status:         domain.SplitBillStatusUnpaid,
 			},
 			{
-				SplitNumber:    1,
+				SplitNumber:    2,
 				SplitMode:      domain.SplitModeCustomAmount,
 				SubtotalAmount: 46000,
 				TotalAmount:    46000,
+				Status:         domain.SplitBillStatusUnpaid,
 			},
 		}
-		if err := domain.ValidateSplitAllocations(orderTotal, orderItems, splits); err == nil {
-			t.Fatal("expected error on duplicate split_number")
+
+		if err := domain.ValidateSplitAllocations(
+			testOrderTotal,
+			items,
+			splits,
+		); err != nil {
+			t.Fatalf("custom allocation baseline rejected: %v", err)
+		}
+
+		splits[1].SplitNumber = splits[0].SplitNumber
+
+		if err := domain.ValidateSplitAllocations(
+			testOrderTotal,
+			items,
+			splits,
+		); err == nil {
+			t.Fatal("duplicate custom split number accepted")
+		}
+	})
+
+	t.Run("rejects missing allocations for positive total", func(t *testing.T) {
+		t.Parallel()
+
+		items, _ := splitAllocationFixture()
+
+		if err := domain.ValidateSplitAllocations(
+			testOrderTotal,
+			items,
+			nil,
+		); err == nil {
+			t.Fatal("positive order total accepted without allocations")
 		}
 	})
 }
 
 func TestCanTransitionOrderStatus(t *testing.T) {
-	if !domain.CanTransitionOrderStatus(domain.OrderStatusPendingPayment, domain.OrderStatusQueued) {
-		t.Fatal("expected pending_payment -> queued to be allowed")
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		from domain.OrderStatus
+		to   domain.OrderStatus
+		want bool
+	}{
+		{
+			name: "pending payment to queued",
+			from: domain.OrderStatusPendingPayment,
+			to:   domain.OrderStatusQueued,
+			want: true,
+		},
+		{
+			name: "queued to preparing",
+			from: domain.OrderStatusQueued,
+			to:   domain.OrderStatusPreparing,
+			want: true,
+		},
+		{
+			name: "preparing to ready",
+			from: domain.OrderStatusPreparing,
+			to:   domain.OrderStatusReady,
+			want: true,
+		},
+		{
+			name: "ready to served",
+			from: domain.OrderStatusReady,
+			to:   domain.OrderStatusServed,
+			want: true,
+		},
+		{
+			name: "served to completed",
+			from: domain.OrderStatusServed,
+			to:   domain.OrderStatusCompleted,
+			want: true,
+		},
+		{
+			name: "completed cannot regress to preparing",
+			from: domain.OrderStatusCompleted,
+			to:   domain.OrderStatusPreparing,
+		},
+		{
+			name: "preparing cannot be cancelled without override",
+			from: domain.OrderStatusPreparing,
+			to:   domain.OrderStatusCancelled,
+		},
+		{
+			name: "cancelled cannot return to queued",
+			from: domain.OrderStatusCancelled,
+			to:   domain.OrderStatusQueued,
+		},
+		{
+			name: "completed cannot return to pending payment",
+			from: domain.OrderStatusCompleted,
+			to:   domain.OrderStatusPendingPayment,
+		},
+		{
+			name: "unknown source status",
+			from: "unsupported",
+			to:   domain.OrderStatusQueued,
+		},
+		{
+			name: "unknown destination status",
+			from: domain.OrderStatusQueued,
+			to:   "unsupported",
+		},
 	}
-	if !domain.CanTransitionOrderStatus(domain.OrderStatusReady, domain.OrderStatusServed) {
-		t.Fatal("expected ready -> served to be allowed")
-	}
-	if !domain.CanTransitionOrderStatus(domain.OrderStatusServed, domain.OrderStatusCompleted) {
-		t.Fatal("expected served -> completed to be allowed")
-	}
-	if domain.CanTransitionOrderStatus(domain.OrderStatusCompleted, domain.OrderStatusPreparing) {
-		t.Fatal("expected completed -> preparing regression to be rejected")
-	}
-	if domain.CanTransitionOrderStatus(domain.OrderStatusPreparing, domain.OrderStatusCancelled) {
-		t.Fatal("expected preparing -> cancelled without override to be rejected")
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := domain.CanTransitionOrderStatus(tt.from, tt.to)
+
+			if got != tt.want {
+				t.Errorf(
+					"CanTransitionOrderStatus(%q, %q) = %v, want %v",
+					tt.from,
+					tt.to,
+					got,
+					tt.want,
+				)
+			}
+		})
 	}
 }
 
+// TestDomainDBTagsMatchMigrationChainSQL provides a lightweight static
+// consistency check between domain models and migration definitions.
+//
+// This test is not a substitute for inspecting the actual PostgreSQL
+// schema after applying the complete migration chain.
 func TestDomainDBTagsMatchMigrationChainSQL(t *testing.T) {
+	t.Parallel()
+
 	sqlText := loadFullMigrationChainSQL(t)
 
-	tableStructs := []struct {
+	tests := []struct {
 		tableName string
 		model     any
 	}{
@@ -177,55 +459,157 @@ func TestDomainDBTagsMatchMigrationChainSQL(t *testing.T) {
 		{"outbox_events", domain.OutboxEvent{}},
 	}
 
-	for _, ts := range tableStructs {
-		t.Run(ts.tableName, func(t *testing.T) {
-			cols := extractTableColumnsAcrossMigrations(t, sqlText, ts.tableName)
-			rt := reflect.TypeOf(ts.model)
-			for i := 0; i < rt.NumField(); i++ {
-				field := rt.Field(i)
-				dbTag := field.Tag.Get("db")
-				if dbTag == "" || dbTag == "-" {
+	for _, tt := range tests {
+		t.Run(tt.tableName, func(t *testing.T) {
+			t.Parallel()
+
+			columns := extractTableColumnsAcrossMigrations(
+				t,
+				sqlText,
+				tt.tableName,
+			)
+
+			modelType := reflect.TypeOf(tt.model)
+
+			if modelType == nil || modelType.Kind() != reflect.Struct {
+				t.Fatal("domain model must be a struct")
+			}
+
+			checked := 0
+
+			for i := 0; i < modelType.NumField(); i++ {
+				field := modelType.Field(i)
+
+				if !field.IsExported() {
 					continue
 				}
-				colName := strings.Split(dbTag, ",")[0]
-				if !cols[colName] {
-					t.Errorf("struct %s field %s has db tag %q, but column %q was not found in migration chain for table %s",
-						rt.Name(), field.Name, dbTag, colName, ts.tableName)
+
+				tag, exists := field.Tag.Lookup("db")
+				if !exists || tag == "-" {
+					continue
 				}
+
+				column, _, _ := strings.Cut(tag, ",")
+
+				if column == "" {
+					t.Errorf(
+						"%s.%s has an empty db column tag",
+						modelType.Name(),
+						field.Name,
+					)
+					continue
+				}
+
+				if column == "-" {
+					continue
+				}
+
+				checked++
+
+				if !columns[column] {
+					t.Errorf(
+						"%s.%s references missing column %q in table %q",
+						modelType.Name(),
+						field.Name,
+						column,
+						tt.tableName,
+					)
+				}
+			}
+
+			if checked == 0 {
+				t.Errorf(
+					"no database fields checked for model %s",
+					modelType.Name(),
+				)
 			}
 		})
 	}
 }
 
+// TestDomainStatusesMatchSQLCheckConstraints checks that domain enum
+// values agree with the latest matching CHECK definition in migrations.
+//
+// PostgreSQL catalog integration tests remain authoritative for the
+// effective constraints installed in the database.
 func TestDomainStatusesMatchSQLCheckConstraints(t *testing.T) {
+	t.Parallel()
+
 	sqlText := loadFullMigrationChainSQL(t)
 
-	checks := []struct {
+	tests := []struct {
 		constraintName string
 		goValues       []string
 	}{
-		{"chk_users_role", toStrings(domain.ValidUserRoles())},
-		{"chk_orders_order_type", toStrings(domain.ValidOrderTypes())},
-		{"chk_orders_billing_mode", toStrings(domain.ValidBillingModes())},
-		{"chk_orders_status", toStrings(domain.ValidOrderStatuses())},
-		{"chk_orders_payment_status", toStrings(domain.ValidOrderPaymentStatuses())},
-		{"chk_orders_stock_status", toStrings(domain.ValidOrderStockStatuses())},
-		{"chk_payment_splits_mode", toStrings(domain.ValidSplitModes())},
-		{"chk_payment_splits_status", toStrings(domain.ValidSplitBillStatuses())},
-		{"chk_payments_method", toStrings(domain.ValidPaymentMethods())},
-		{"chk_payments_status", toStrings(domain.ValidPaymentAttemptStatuses())},
+		{
+			"chk_users_role",
+			toStrings(domain.ValidUserRoles()),
+		},
+		{
+			"chk_orders_order_type",
+			toStrings(domain.ValidOrderTypes()),
+		},
+		{
+			"chk_orders_billing_mode",
+			toStrings(domain.ValidBillingModes()),
+		},
+		{
+			"chk_orders_status",
+			toStrings(domain.ValidOrderStatuses()),
+		},
+		{
+			"chk_orders_payment_status",
+			toStrings(domain.ValidOrderPaymentStatuses()),
+		},
+		{
+			"chk_orders_stock_status",
+			toStrings(domain.ValidOrderStockStatuses()),
+		},
+		{
+			"chk_payment_splits_mode",
+			toStrings(domain.ValidSplitModes()),
+		},
+		{
+			"chk_payment_splits_status",
+			toStrings(domain.ValidSplitBillStatuses()),
+		},
+		{
+			"chk_payments_method",
+			toStrings(domain.ValidPaymentMethods()),
+		},
+		{
+			"chk_payments_status",
+			toStrings(domain.ValidPaymentAttemptStatuses()),
+		},
 	}
 
-	for _, tc := range checks {
-		t.Run(tc.constraintName, func(t *testing.T) {
-			sqlValues := extractCheckInValues(t, sqlText, tc.constraintName)
-			sort.Strings(sqlValues)
-			goSorted := slices.Clone(tc.goValues)
-			sort.Strings(goSorted)
+	for _, tt := range tests {
+		t.Run(tt.constraintName, func(t *testing.T) {
+			t.Parallel()
 
-			if !slices.Equal(sqlValues, goSorted) {
-				t.Errorf("constraint %s mismatch:\n  SQL CHECK: %v\n  Go Domain: %v",
-					tc.constraintName, sqlValues, goSorted)
+			sqlValues := extractCheckInValues(
+				t,
+				sqlText,
+				tt.constraintName,
+			)
+
+			assertUniqueValues(t, "SQL CHECK", sqlValues)
+			assertUniqueValues(t, "Go domain", tt.goValues)
+
+			goValues := slices.Clone(tt.goValues)
+
+			slices.Sort(sqlValues)
+			slices.Sort(goValues)
+
+			if !slices.Equal(sqlValues, goValues) {
+				t.Errorf(
+					"constraint %s mismatch:\n"+
+						"  SQL CHECK: %v\n"+
+						"  Go domain: %v",
+					tt.constraintName,
+					sqlValues,
+					goValues,
+				)
 			}
 		})
 	}
@@ -233,104 +617,402 @@ func TestDomainStatusesMatchSQLCheckConstraints(t *testing.T) {
 
 func toStrings[T ~string](items []T) []string {
 	out := make([]string, len(items))
-	for i, v := range items {
-		out[i] = string(v)
+
+	for i, item := range items {
+		out[i] = string(item)
 	}
+
 	return out
 }
 
+func assertUniqueValues(
+	t *testing.T,
+	source string,
+	values []string,
+) {
+	t.Helper()
+
+	if len(values) == 0 {
+		t.Fatalf("%s contains no values", source)
+	}
+
+	seen := make(map[string]struct{}, len(values))
+
+	for _, value := range values {
+		if value == "" {
+			t.Errorf("%s contains an empty value", source)
+		}
+
+		if _, exists := seen[value]; exists {
+			t.Errorf(
+				"%s contains duplicate value %q",
+				source,
+				value,
+			)
+		}
+
+		seen[value] = struct{}{}
+	}
+}
+
+// loadFullMigrationChainSQL reads forward migrations in lexical order.
+//
+// Migration filenames must use the repository's sortable version
+// convention. Historical migrations are read without modification.
 func loadFullMigrationChainSQL(t *testing.T) string {
 	t.Helper()
-	migrationsDir := filepath.Join("..", "..", "db", "migrations")
-	entries, err := os.ReadDir(migrationsDir)
+
+	dir := filepath.FromSlash(migrationsDir)
+
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		t.Fatalf("failed to read migrations directory %s: %v", migrationsDir, err)
+		t.Fatalf("read migration directory %q: %v", dir, err)
 	}
-	var upFiles []string
+
+	var files []string
+
 	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".up.sql") {
-			upFiles = append(upFiles, entry.Name())
+		if entry.IsDir() {
+			continue
+		}
+
+		if strings.HasSuffix(entry.Name(), ".up.sql") {
+			files = append(files, entry.Name())
 		}
 	}
-	sort.Strings(upFiles)
-	if len(upFiles) == 0 {
-		t.Fatal("no *.up.sql files found in db/migrations")
+
+	if len(files) == 0 {
+		t.Fatalf("no forward migrations found in %q", dir)
 	}
 
-	var b strings.Builder
-	for _, fileName := range upFiles {
-		raw, err := os.ReadFile(filepath.Join(migrationsDir, fileName))
+	slices.Sort(files)
+
+	var sql strings.Builder
+
+	for _, name := range files {
+		path := filepath.Join(dir, name)
+
+		raw, err := os.ReadFile(path)
 		if err != nil {
-			t.Fatalf("failed to read %s: %v", fileName, err)
+			t.Fatalf("read migration %q: %v", name, err)
 		}
-		b.Write(raw)
-		b.WriteString("\n")
+
+		sql.Write(raw)
+		sql.WriteString("\n")
 	}
-	return b.String()
+
+	return sql.String()
 }
 
-func extractTableColumnsAcrossMigrations(t *testing.T, sqlText, tableName string) map[string]bool {
+var createColumnPattern = regexp.MustCompile(
+	`(?im)^\s*([a-z_][a-z0-9_]*)\s+`,
+)
+
+var columnActionPattern = regexp.MustCompile(
+	`(?is)\b(?:` +
+		`ADD\s+COLUMN(?:\s+IF\s+NOT\s+EXISTS)?\s+([a-z_][a-z0-9_]*)` +
+		`|DROP\s+COLUMN(?:\s+IF\s+EXISTS)?\s+([a-z_][a-z0-9_]*)` +
+		`|RENAME\s+COLUMN\s+([a-z_][a-z0-9_]*)\s+TO\s+([a-z_][a-z0-9_]*)` +
+		`)\b`,
+)
+
+// extractTableColumnsAcrossMigrations performs a convention-based
+// inspection of CREATE TABLE and common ALTER TABLE column operations.
+//
+// It is deliberately limited to the repository's SQL formatting
+// conventions and is not a general PostgreSQL parser.
+func extractTableColumnsAcrossMigrations(
+	t *testing.T,
+	sqlText string,
+	tableName string,
+) map[string]bool {
 	t.Helper()
-	cols := make(map[string]bool)
 
-	header := "CREATE TABLE IF NOT EXISTS " + tableName + " ("
-	startIdx := strings.Index(sqlText, header)
-	if startIdx == -1 {
-		t.Fatalf("CREATE TABLE IF NOT EXISTS %s not found in migration chain", tableName)
-	}
-	rest := sqlText[startIdx+len(header):]
-	endIdx := strings.Index(rest, "\n);")
-	if endIdx == -1 {
-		t.Fatalf("closing ); for table %s not found in migration chain", tableName)
-	}
-	createBlock := rest[:endIdx]
+	columns := make(map[string]bool)
 
-	lineRe := regexp.MustCompile(`(?m)^\s*([a-z_][a-z0-9_]*)\s+`)
-	for _, match := range lineRe.FindAllStringSubmatch(createBlock, -1) {
-		word := match[1]
-		if word != "constraint" && word != "primary" && word != "unique" && word != "foreign" {
-			cols[word] = true
+	tablePattern := `(?:public\.)?` + regexp.QuoteMeta(tableName)
+
+	createPattern := regexp.MustCompile(
+		`(?is)\bCREATE\s+TABLE\s+` +
+			`(?:IF\s+NOT\s+EXISTS\s+)?` +
+			tablePattern +
+			`\s*\(`,
+	)
+
+	location := createPattern.FindStringIndex(sqlText)
+
+	if location == nil {
+		t.Fatalf(
+			"CREATE TABLE for %q not found in migration chain",
+			tableName,
+		)
+	}
+
+	rest := sqlText[location[1]:]
+
+	endPattern := regexp.MustCompile(`(?m)^\s*\)\s*;`)
+	end := endPattern.FindStringIndex(rest)
+
+	if end == nil {
+		t.Fatalf(
+			"closing CREATE TABLE statement for %q not found",
+			tableName,
+		)
+	}
+
+	createBlock := rest[:end[0]]
+
+	for _, match := range createColumnPattern.FindAllStringSubmatch(
+		createBlock,
+		-1,
+	) {
+		name := strings.ToLower(match[1])
+
+		switch name {
+		case "constraint",
+			"primary",
+			"unique",
+			"foreign",
+			"check",
+			"exclude",
+			"references",
+			"on",
+			"deferrable",
+			"initially":
+			continue
+		}
+
+		columns[name] = true
+	}
+
+	if len(columns) == 0 {
+		t.Fatalf(
+			"no columns extracted from CREATE TABLE %q",
+			tableName,
+		)
+	}
+
+	alterPattern := regexp.MustCompile(
+		`(?is)\bALTER\s+TABLE\s+` +
+			`(?:IF\s+EXISTS\s+)?` +
+			`(?:ONLY\s+)?` +
+			tablePattern +
+			`\s+([^;]+);`,
+	)
+
+	remainingSQL := rest[end[1]:]
+
+	for _, statement := range alterPattern.FindAllStringSubmatch(
+		remainingSQL,
+		-1,
+	) {
+		actions := columnActionPattern.FindAllStringSubmatch(
+			statement[1],
+			-1,
+		)
+
+		for _, action := range actions {
+			switch {
+			case action[1] != "":
+				name := strings.ToLower(action[1])
+				columns[name] = true
+
+			case action[2] != "":
+				name := strings.ToLower(action[2])
+				delete(columns, name)
+
+			case action[3] != "" && action[4] != "":
+				oldName := strings.ToLower(action[3])
+				newName := strings.ToLower(action[4])
+
+				if columns[oldName] {
+					delete(columns, oldName)
+					columns[newName] = true
+				}
+			}
 		}
 	}
 
-	alterStatementPattern := `(?is)ALTER\s+TABLE\s+` + regexp.QuoteMeta(tableName) + `\s+([^;]+);`
-	alterStatementRe := regexp.MustCompile(alterStatementPattern)
-	columnRe := regexp.MustCompile(`(?is)ADD\s+COLUMN(?:\s+IF\s+NOT\s+EXISTS)?\s+([a-z_][a-z0-9_]*)\b`)
-	for _, statement := range alterStatementRe.FindAllStringSubmatch(sqlText, -1) {
-		for _, match := range columnRe.FindAllStringSubmatch(statement[1], -1) {
-			cols[match[1]] = true
-		}
-	}
-
-	return cols
+	return columns
 }
 
-func extractCheckInValues(t *testing.T, sqlText, constraintName string) []string {
+var quotedSQLValuePattern = regexp.MustCompile(
+	`'((?:[^']|'')*)'`,
+)
+
+// extractCheckInValues reads the latest matching CHECK IN definition.
+//
+// This helper supports simple named CHECK constraints using an IN list.
+// It does not evaluate arbitrary SQL expressions or constraint lifecycles.
+func extractCheckInValues(
+	t *testing.T,
+	sqlText string,
+	constraintName string,
+) []string {
 	t.Helper()
-	pattern := `CONSTRAINT\s+` + regexp.QuoteMeta(constraintName) + `\s+CHECK\s*\([a-z_]+\s+IN\s*\(([^)]+)\)\)`
+
+	pattern := `(?is)\bCONSTRAINT\s+` +
+		regexp.QuoteMeta(constraintName) +
+		`\s+CHECK\s*\(\s*[a-z_][a-z0-9_]*` +
+		`\s+IN\s*\(([^)]+)\)\s*\)`
+
 	re := regexp.MustCompile(pattern)
+
 	matches := re.FindAllStringSubmatch(sqlText, -1)
+
 	if len(matches) == 0 {
-		t.Fatalf("CONSTRAINT %s CHECK (... IN (...)) not found in migration chain", constraintName)
+		t.Fatalf(
+			"CHECK IN constraint %q not found in migration chain",
+			constraintName,
+		)
 	}
-	lastMatch := matches[len(matches)-1][1]
-	quoteRe := regexp.MustCompile(`'([^']+)'`)
-	var vals []string
-	for _, m := range quoteRe.FindAllStringSubmatch(lastMatch, -1) {
-		vals = append(vals, m[1])
+
+	lastDefinition := matches[len(matches)-1][1]
+
+	quotedValues := quotedSQLValuePattern.FindAllStringSubmatch(
+		lastDefinition,
+		-1,
+	)
+
+	if len(quotedValues) == 0 {
+		t.Fatalf(
+			"constraint %q contains no quoted values",
+			constraintName,
+		)
 	}
-	return vals
+
+	values := make([]string, 0, len(quotedValues))
+
+	for _, match := range quotedValues {
+		values = append(
+			values,
+			strings.ReplaceAll(match[1], "''", "'"),
+		)
+	}
+
+	return values
 }
 
-func TestStockReservationMigrationUsesSafeLegacyDefault(t *testing.T) {
-	migrationPath := filepath.Join("..", "..", "db", "migrations", "20261030000003_add_orders_stock_reservation.up.sql")
-	raw, err := os.ReadFile(migrationPath)
-	if err != nil {
-		t.Fatalf("failed to read stock reservation migration: %v", err)
+func TestExtractTableColumnsAcrossMigrations(t *testing.T) {
+	t.Parallel()
+
+	const sql = `
+CREATE TABLE IF NOT EXISTS orders (
+	id UUID PRIMARY KEY,
+	legacy_status VARCHAR(20),
+	temporary_value TEXT,
+	CONSTRAINT chk_orders_id CHECK (id IS NOT NULL)
+);
+
+ALTER TABLE orders
+	ADD COLUMN IF NOT EXISTS stock_status VARCHAR(20),
+	ADD COLUMN total_amount BIGINT;
+
+ALTER TABLE orders
+	RENAME COLUMN legacy_status TO status;
+
+ALTER TABLE orders
+	DROP COLUMN IF EXISTS temporary_value;
+
+ALTER TABLE unrelated_orders
+	ADD COLUMN unrelated_value TEXT;
+`
+
+	columns := extractTableColumnsAcrossMigrations(
+		t,
+		sql,
+		"orders",
+	)
+
+	want := map[string]bool{
+		"id":           true,
+		"status":       true,
+		"stock_status": true,
+		"total_amount": true,
 	}
 
-	pattern := regexp.MustCompile(`(?i)ADD COLUMN IF NOT EXISTS stock_status\s+VARCHAR\(20\)\s+NOT NULL\s+DEFAULT\s+'not_tracked'`)
+	if !reflect.DeepEqual(columns, want) {
+		t.Errorf(
+			"extracted columns = %v, want %v",
+			columns,
+			want,
+		)
+	}
+}
+
+func TestExtractCheckInValuesUsesLatestDefinition(t *testing.T) {
+	t.Parallel()
+
+	const sql = `
+CREATE TABLE orders (
+	status VARCHAR(20),
+	CONSTRAINT chk_orders_status
+		CHECK (status IN ('queued', 'preparing'))
+);
+
+ALTER TABLE orders
+	DROP CONSTRAINT chk_orders_status;
+
+ALTER TABLE orders
+	ADD CONSTRAINT chk_orders_status
+	CHECK (status IN (
+		'queued',
+		'preparing',
+		'ready',
+		'completed'
+	));
+`
+
+	got := extractCheckInValues(
+		t,
+		sql,
+		"chk_orders_status",
+	)
+
+	want := []string{
+		"queued",
+		"preparing",
+		"ready",
+		"completed",
+	}
+
+	if !slices.Equal(got, want) {
+		t.Errorf(
+			"constraint values = %v, want %v",
+			got,
+			want,
+		)
+	}
+}
+
+// TestStockReservationMigrationUsesSafeLegacyDefault protects historical
+// orders from being incorrectly classified as newly reserved stock.
+func TestStockReservationMigrationUsesSafeLegacyDefault(t *testing.T) {
+	t.Parallel()
+
+	const migrationName = "20261030000003_add_orders_stock_reservation.up.sql"
+
+	path := filepath.Join(
+		filepath.FromSlash(migrationsDir),
+		migrationName,
+	)
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read stock reservation migration: %v", err)
+	}
+
+	pattern := regexp.MustCompile(
+		`(?is)\bADD\s+COLUMN\s+` +
+			`(?:IF\s+NOT\s+EXISTS\s+)?` +
+			`stock_status\s+VARCHAR\s*\(\s*20\s*\)` +
+			`\s+NOT\s+NULL\s+DEFAULT\s+'not_tracked'`,
+	)
+
 	if !pattern.Match(raw) {
-		t.Fatal("legacy orders must default to stock_status='not_tracked'; only newly created orders may explicitly reserve stock")
+		t.Fatal(
+			"legacy orders must default to stock_status='not_tracked'; " +
+				"new orders must explicitly establish their reservation state",
+		)
 	}
 }

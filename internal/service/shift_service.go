@@ -18,6 +18,7 @@ import (
 
 var (
 	ErrDrawerConflict           = errors.New("laci kas sudah memiliki sesi shift aktif atau nama duplikat")
+	ErrShiftReportNotFound      = errors.New("shift report not found")
 	ErrShiftConflict            = errors.New("sesi shift tidak dalam status terbuka")
 	ErrVarianceExceedsTolerance = errors.New("selisih kas melebihi batas toleransi toko")
 	ErrInvalidOwnerPIN          = errors.New("PIN Owner tidak valid")
@@ -772,6 +773,9 @@ func (s *ShiftService) GetXReport(ctx context.Context, actor *AuthenticatedStaff
 	var report *domain.XReport
 	err := database.WithTenantTx(ctx, s.db, actor.Staff.Store.ID, func(tx *sqlx.Tx) error {
 		shift, err := s.repo.GetShiftByID(ctx, tx, actor.Staff.Store.ID, shiftID)
+		if errors.Is(err, postgres.ErrShiftNotFound) {
+			return ErrShiftReportNotFound
+		}
 		if err != nil {
 			return err
 		}
@@ -837,6 +841,9 @@ func (s *ShiftService) GetZReport(ctx context.Context, actor *AuthenticatedStaff
 	var report *domain.ZReport
 	err := database.WithTenantTx(ctx, s.db, actor.Staff.Store.ID, func(tx *sqlx.Tx) error {
 		shift, err := s.repo.GetShiftByID(ctx, tx, actor.Staff.Store.ID, shiftID)
+		if errors.Is(err, postgres.ErrShiftNotFound) {
+			return ErrShiftReportNotFound
+		}
 		if err != nil {
 			return err
 		}

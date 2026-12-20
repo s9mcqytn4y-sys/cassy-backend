@@ -5,16 +5,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
+
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/config"
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/domain"
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/handler"
@@ -24,283 +27,1249 @@ import (
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/service"
 )
 
-// TestInvoicesIntegration covers v0.11.1 PR 11.9 (X18): business customers, charging orders to an account,
-// billing them on one invoice, instalments, the PDF, and the refund guard.
+// TestInvoicesIntegration verifies X18 business customers, account charges,
+// invoice issuance, instalments, concurrent payment protection, PDF export,
+// tenant isolation, and audit logging.
+//
+// This suite requires a disposable PostgreSQL integration database.
 func TestInvoicesIntegration(t *testing.T) {
+	const (
+		testPIN      = "482913"
+		testSecret   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		productPrice = 30000
+		paymentTerms = 30
+		testTimeout  = 2 * time.Minute
+	)
+
 	dsn := strings.TrimSpace(os.Getenv("TEST_APP_DATABASE_URL"))
+	migratorDSN := strings.TrimSpace(os.Getenv("TEST_MIGRATOR_DATABASE_URL"))
+
 	if dsn == "" {
-		t.Skip("TEST_APP_DATABASE_URL not set; skipping invoice integration test")
+		t.Skip("TEST_APP_DATABASE_URL not configured")
 	}
-	db, err := database.NewPostgresDB(&config.Config{DatabaseURL: dsn})
+
+	if migratorDSN == "" {
+		t.Fatal("TEST_MIGRATOR_DATABASE_URL not configured")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
+	defer cancel()
+
+	db, err := database.NewPostgresDB(&config.Config{
+		DatabaseURL: dsn,
+	})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("cannot open runtime integration database")
 	}
-	t.Cleanup(func() { _ = db.Close() })
-	ctx := context.Background()
-	storeID := uuid.MustParse("11111111-1111-4111-8111-111111111111")
+
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close runtime database: %v", err)
+		}
+	})
+
+	migratorDB, err := database.NewPostgresDB(&config.Config{
+		DatabaseURL: migratorDSN,
+	})
+	if err != nil {
+		t.Fatal("cannot open migrator integration database")
+	}
+
+	t.Cleanup(func() {
+		if err := migratorDB.Close(); err != nil {
+			t.Errorf("close migrator database: %v", err)
+		}
+	})
+
+	var validRole bool
+
+	if err := db.GetContext(ctx, &validRole, `
+		SELECT
+			rolname = 'cassy_app'
+			AND NOT rolsuper
+			AND NOT rolbypassrls
+		FROM pg_roles
+		WHERE rolname = current_user
+	`); err != nil {
+		t.Fatalf("inspect runtime role: %v", err)
+	}
+
+	if !validRole {
+		t.Fatal("expected cassy_app without superuser or BYPASSRLS")
+	}
+
+	type tenantFixture struct {
+		ID      uuid.UUID
+		OwnerID uuid.UUID
+		Slug    string
+		Email   string
+	}
+
+	suffix := uuid.NewString()[:8]
+
+	bootstrap := func(label string) tenantFixture {
+		t.Helper()
+
+		slug := "invoice-" + label + "-" + suffix
+		email := "owner." + slug + "@example.test"
+
+		storeID, ownerID, err := service.BootstrapStore(
+			ctx,
+			migratorDB,
+			service.BootstrapStoreInput{
+				Slug:       slug,
+				StoreName:  "Invoice Fixture " + label,
+				OwnerName:  "Synthetic Owner",
+				OwnerEmail: email,
+				PIN:        testPIN,
+			},
+		)
+		if err != nil {
+			t.Fatalf("bootstrap tenant: %v", err)
+		}
+
+		return tenantFixture{
+			ID:      storeID,
+			OwnerID: ownerID,
+			Slug:    slug,
+			Email:   email,
+		}
+	}
+
+	storeA := bootstrap("a")
+	storeB := bootstrap("b")
+
+	cashierEmail := "cashier." + suffix + "@example.test"
+
+	result, err := migratorDB.ExecContext(ctx, `
+		INSERT INTO users (
+			store_id,
+			email,
+			full_name,
+			role,
+			pin_hash,
+			is_active,
+			pin_set_at
+		)
+		SELECT
+			store_id,
+			$3,
+			'Synthetic Cashier',
+			'cashier',
+			pin_hash,
+			TRUE,
+			NOW()
+		FROM users
+		WHERE store_id = $1
+		  AND id = $2
+	`, storeA.ID, storeA.OwnerID, cashierEmail)
+	if err != nil {
+		t.Fatalf("create cashier fixture: %v", err)
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil || affected != 1 {
+		t.Fatal("expected exactly one cashier fixture")
+	}
 
 	gin.SetMode(gin.TestMode)
-	authSvc := service.NewAuthService(db, postgres.NewAuthRepository(), "integration-test-jwt-secret-at-least-32-chars", service.AuthPolicy{
-		AccessTokenTTL: 15 * time.Minute, RefreshTokenTTL: 12 * time.Hour, SessionIdleTimeout: 2 * time.Hour,
-		MaxSessions: 3, PINMaxFailures: 5, PINLockout: 15 * time.Minute, MaxConcurrentHashes: 8,
-	})
+
+	authSvc := service.NewAuthService(
+		db,
+		postgres.NewAuthRepository(),
+		testSecret,
+		service.AuthPolicy{
+			AccessTokenTTL:      15 * time.Minute,
+			RefreshTokenTTL:     12 * time.Hour,
+			SessionIdleTimeout:  2 * time.Hour,
+			MaxSessions:         3,
+			PINMaxFailures:      5,
+			PINLockout:          15 * time.Minute,
+			MaxConcurrentHashes: 8,
+		},
+	)
+
 	ah := handler.NewAuthHandler(authSvc)
-	orderRepo, paymentRepo := postgres.NewOrderRepository(), postgres.NewPaymentRepository()
-	pos := handler.NewPOSHandler(service.NewOrderService(db, orderRepo), service.NewPaymentService(db, paymentRepo, orderRepo, nil), service.NewSettingsService(db))
-	pos.SetOperational(service.NewOperationalService(db, orderRepo, paymentRepo, nil, nil, nil))
+
+	orderRepo := postgres.NewOrderRepository()
+	paymentRepo := postgres.NewPaymentRepository()
+
+	pos := handler.NewPOSHandler(
+		service.NewOrderService(db, orderRepo),
+		service.NewPaymentService(db, paymentRepo, orderRepo, nil),
+		service.NewSettingsService(db),
+	)
+
+	pos.SetOperational(
+		service.NewOperationalService(
+			db,
+			orderRepo,
+			paymentRepo,
+			nil,
+			nil,
+			nil,
+		),
+	)
+
 	ch := handler.NewCatalogHandler(service.NewCatalogService(db))
 	sh := handler.NewShiftHandler(service.NewShiftService(db))
 	ih := handler.NewInvoiceHandler(service.NewInvoiceService(db))
 
-	r := gin.New()
-	r.POST("/login", ah.Login)
-	r.POST("/pos/drawers", ah.RequirePermission(rbac.CashDrawerManage), sh.CreateDrawer)
-	r.POST("/pos/shifts", ah.RequireStaff(), sh.OpenShift)
-	r.POST("/pos/shifts/:id/force-close", ah.RequireStaff(), sh.ForceCloseShift)
-	r.POST("/pos/orders", ah.RequirePermission(rbac.OrderPOSCreate), pos.CreateOrder)
-	r.POST("/pos/orders/:id/payments", ah.RequireStaff(), pos.InitiatePayment)
-	r.POST("/pos/orders/:id/payments/:payment_id/refund", ah.RequirePermission(rbac.PaymentRefund), pos.RefundPayment)
-	r.GET("/pos/business-customers", ah.RequirePermission(rbac.PaymentTenderDirect), ih.ListChargeableCustomers)
-	r.POST("/catalog/products", ah.RequirePermission(rbac.CatalogManage), ch.CreateProduct)
-	r.DELETE("/catalog/products/:id", ah.RequirePermission(rbac.CatalogManage), ch.ArchiveProduct)
-	inv := r.Group("/invoices", ah.RequirePermission(rbac.InvoiceManage))
-	inv.GET("/customers", ih.ListBusinessCustomers)
-	inv.POST("/customers", ih.CreateBusinessCustomer)
-	inv.PATCH("/customers/:id", ih.UpdateBusinessCustomer)
-	inv.GET("/uninvoiced-orders", ih.ListUninvoicedOrders)
-	inv.GET("", ih.ListInvoices)
-	inv.POST("", ih.CreateInvoice)
-	inv.GET("/:id", ih.GetInvoice)
-	inv.GET("/:id/pdf", ih.InvoicePDF)
-	inv.POST("/:id/payments", ih.PayInvoice)
+	router := gin.New()
 
-	call := func(method, path, authz string, body any) *httptest.ResponseRecorder {
-		var buf bytes.Buffer
+	router.POST("/login", ah.Login)
+
+	router.POST(
+		"/pos/drawers",
+		ah.RequirePermission(rbac.CashDrawerManage),
+		sh.CreateDrawer,
+	)
+
+	router.POST("/pos/shifts", ah.RequireStaff(), sh.OpenShift)
+	router.POST("/pos/shifts/:id/force-close", ah.RequireStaff(), sh.ForceCloseShift)
+
+	router.POST(
+		"/pos/orders",
+		ah.RequirePermission(rbac.OrderPOSCreate),
+		pos.CreateOrder,
+	)
+
+	router.POST(
+		"/pos/orders/:id/payments",
+		ah.RequireStaff(),
+		pos.InitiatePayment,
+	)
+
+	router.POST(
+		"/pos/orders/:id/payments/:payment_id/refund",
+		ah.RequirePermission(rbac.PaymentRefund),
+		pos.RefundPayment,
+	)
+
+	router.GET(
+		"/pos/business-customers",
+		ah.RequirePermission(rbac.PaymentTenderDirect),
+		ih.ListChargeableCustomers,
+	)
+
+	router.POST(
+		"/catalog/products",
+		ah.RequirePermission(rbac.CatalogManage),
+		ch.CreateProduct,
+	)
+
+	invoices := router.Group(
+		"/invoices",
+		ah.RequirePermission(rbac.InvoiceManage),
+	)
+
+	invoices.GET("/customers", ih.ListBusinessCustomers)
+	invoices.POST("/customers", ih.CreateBusinessCustomer)
+	invoices.PATCH("/customers/:id", ih.UpdateBusinessCustomer)
+	invoices.GET("/uninvoiced-orders", ih.ListUninvoicedOrders)
+	invoices.GET("", ih.ListInvoices)
+	invoices.POST("", ih.CreateInvoice)
+	invoices.GET("/:id", ih.GetInvoice)
+	invoices.GET("/:id/pdf", ih.InvoicePDF)
+	invoices.POST("/:id/payments", ih.PayInvoice)
+
+	request := func(
+		requestCtx context.Context,
+		method, path, auth string,
+		body any,
+	) (*httptest.ResponseRecorder, error) {
+		var payload []byte
+
 		if body != nil {
-			_ = json.NewEncoder(&buf).Encode(body)
+			encoded, err := json.Marshal(body)
+			if err != nil {
+				return nil, err
+			}
+
+			payload = encoded
 		}
-		req := httptest.NewRequest(method, path, &buf)
-		req.Header.Set("Content-Type", "application/json")
-		if authz != "" {
-			req.Header.Set("Authorization", authz)
+
+		req := httptest.NewRequestWithContext(
+			requestCtx,
+			method,
+			path,
+			bytes.NewReader(payload),
+		)
+
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
 		}
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, req)
-		return w
+
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, req)
+
+		return res, nil
 	}
-	login := func(email string) string {
+
+	call := func(
+		method, path, auth string,
+		body any,
+	) *httptest.ResponseRecorder {
 		t.Helper()
-		res := call("POST", "/login", "", map[string]string{"store_slug": "central-cafe", "email": email, "pin": "482913"})
-		if res.Code != http.StatusOK {
-			t.Fatalf("login %s failed: %d", email, res.Code)
+
+		res, err := request(ctx, method, path, auth, body)
+		if err != nil {
+			t.Fatalf("encode request: %v", err)
 		}
-		var s struct {
+
+		return res
+	}
+
+	expect := func(
+		res *httptest.ResponseRecorder,
+		want int,
+	) *httptest.ResponseRecorder {
+		t.Helper()
+
+		if res.Code != want {
+			t.Fatalf("HTTP status = %d, want %d", res.Code, want)
+		}
+
+		return res
+	}
+
+	expectClientError := func(res *httptest.ResponseRecorder) {
+		t.Helper()
+
+		if res.Code < 400 || res.Code >= 500 {
+			t.Fatalf("expected client error, got %d", res.Code)
+		}
+	}
+
+	decode := func(res *httptest.ResponseRecorder, target any) {
+		t.Helper()
+
+		if err := json.Unmarshal(res.Body.Bytes(), target); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+	}
+
+	login := func(store tenantFixture, email string) string {
+		t.Helper()
+
+		var session struct {
 			AccessToken string `json:"access_token"`
 		}
-		_ = json.Unmarshal(res.Body.Bytes(), &s)
-		return "Bearer " + s.AccessToken
+
+		decode(expect(call(
+			http.MethodPost,
+			"/login",
+			"",
+			map[string]string{
+				"store_slug": store.Slug,
+				"email":      email,
+				"pin":        testPIN,
+			},
+		), http.StatusOK), &session)
+
+		if session.AccessToken == "" {
+			t.Fatal("login returned an empty token")
+		}
+
+		return "Bearer " + session.AccessToken
 	}
-	inStore := func(fn func(tx *sqlx.Tx) error) {
+
+	inStore := func(storeID uuid.UUID, fn func(*sqlx.Tx) error) {
 		t.Helper()
+
 		if err := database.WithTenantTx(ctx, db, storeID, fn); err != nil {
-			t.Fatalf("tenant tx failed: %v", err)
+			t.Fatalf("tenant transaction: %v", err)
 		}
 	}
-	owner, cashier := login("abdulaziz543333@gmail.com"), login("cashier.central@mycaffe.local")
-	suffix := uuid.NewString()[:6]
 
-	res := call("POST", "/catalog/products", owner, map[string]any{"name": "Katering " + suffix, "product_type": "prepared",
-		"prep_station": "bar", "variants": []map[string]any{{"name": "Reguler", "price": 30000, "is_default": true}}})
-	if res.Code != http.StatusCreated {
-		t.Fatalf("create product failed: %d: %s", res.Code, res.Body.String())
-	}
-	var product struct {
+	owner := login(storeA, storeA.Email)
+	cashier := login(storeA, cashierEmail)
+	foreignOwner := login(storeB, storeB.Email)
+
+	type identifier struct {
 		ID uuid.UUID `json:"id"`
 	}
-	_ = json.Unmarshal(res.Body.Bytes(), &product)
-	t.Cleanup(func() { call("DELETE", "/catalog/products/"+product.ID.String(), owner, nil) })
 
-	newCustomer := func(name string, terms int) uuid.UUID {
-		t.Helper()
-		res := call("POST", "/invoices/customers", owner, map[string]any{"name": name + " " + suffix, "tax_id": "01.234", "email": "ap@example.com",
-			"phone": "081234567890", "payment_terms_days": terms})
-		if res.Code != http.StatusCreated {
-			t.Fatalf("create customer failed: %d: %s", res.Code, res.Body.String())
-		}
-		var out struct {
-			ID uuid.UUID `json:"id"`
-		}
-		_ = json.Unmarshal(res.Body.Bytes(), &out)
-		return out.ID
+	var product identifier
+
+	decode(expect(call(
+		http.MethodPost,
+		"/catalog/products",
+		owner,
+		map[string]any{
+			"name":         "Fixture Catering",
+			"product_type": "prepared",
+			"prep_station": "bar",
+			"variants": []map[string]any{
+				{
+					"name":       "Reguler",
+					"price":      productPrice,
+					"is_default": true,
+				},
+			},
+		},
+	), http.StatusCreated), &product)
+
+	if product.ID == uuid.Nil {
+		t.Fatal("empty product ID")
 	}
-	var acme, other uuid.UUID
-	t.Run("OwnerManagesBusinessCustomers", func(t *testing.T) {
-		if res := call("GET", "/invoices/customers", cashier, nil); res.Code != http.StatusForbidden {
-			t.Fatalf("cashier must not manage business customers, got %d", res.Code)
+
+	t.Log("Business customer authorization and tenant isolation")
+
+	expect(call(
+		http.MethodGet,
+		"/invoices/customers",
+		"",
+		nil,
+	), http.StatusUnauthorized)
+
+	expect(call(
+		http.MethodGet,
+		"/invoices/customers",
+		cashier,
+		nil,
+	), http.StatusForbidden)
+
+	expect(call(
+		http.MethodPost,
+		"/invoices/customers",
+		cashier,
+		map[string]string{"name": "Unauthorized Customer"},
+	), http.StatusForbidden)
+
+	const (
+		customerEmail = "billing@example.test"
+		customerPhone = "081234567890"
+		customerTaxID = "01.234"
+	)
+
+	createCustomer := func(
+		auth, name string,
+		terms int,
+	) uuid.UUID {
+		t.Helper()
+
+		var customer identifier
+
+		decode(expect(call(
+			http.MethodPost,
+			"/invoices/customers",
+			auth,
+			map[string]any{
+				"name":               name,
+				"tax_id":             customerTaxID,
+				"email":              customerEmail,
+				"phone":              customerPhone,
+				"payment_terms_days": terms,
+			},
+		), http.StatusCreated), &customer)
+
+		if customer.ID == uuid.Nil {
+			t.Fatal("empty business customer ID")
 		}
-		acme, other = newCustomer("PT Acme", 30), newCustomer("PT Lain", 7)
-		if res := call("POST", "/invoices/customers", owner, map[string]any{"name": "PT Acme " + suffix}); res.Code != http.StatusConflict {
-			t.Fatalf("a duplicate name must be 409, got %d", res.Code)
+
+		return customer.ID
+	}
+
+	acme := createCustomer(owner, "Fixture Acme", paymentTerms)
+	other := createCustomer(owner, "Fixture Other", 7)
+	foreignCustomer := createCustomer(foreignOwner, "Fixture Acme", 30)
+
+	expect(call(
+		http.MethodPost,
+		"/invoices/customers",
+		owner,
+		map[string]string{"name": "Fixture Acme"},
+	), http.StatusConflict)
+
+	expect(call(
+		http.MethodPost,
+		"/invoices/customers",
+		owner,
+		map[string]string{
+			"name":  "Invalid Customer",
+			"email": "invalid-email",
+		},
+	), http.StatusUnprocessableEntity)
+
+	expect(call(
+		http.MethodPatch,
+		"/invoices/customers/"+acme.String(),
+		foreignOwner,
+		map[string]int{"payment_terms_days": 90},
+	), http.StatusNotFound)
+
+	picker := expect(call(
+		http.MethodGet,
+		"/pos/business-customers",
+		cashier,
+		nil,
+	), http.StatusOK)
+
+	if !strings.Contains(picker.Body.String(), acme.String()) ||
+		!strings.Contains(picker.Body.String(), other.String()) ||
+		strings.Contains(picker.Body.String(), foreignCustomer.String()) {
+		t.Fatal("invalid business customer picker projection")
+	}
+
+	for _, privateValue := range []string{
+		customerEmail,
+		customerPhone,
+		customerTaxID,
+	} {
+		if strings.Contains(picker.Body.String(), privateValue) {
+			t.Fatal("POS customer picker exposes private contact data")
 		}
-		if res := call("POST", "/invoices/customers", owner, map[string]any{"name": "X " + suffix, "email": "bukan-email"}); res.Code != http.StatusUnprocessableEntity {
-			t.Fatalf("a bad e-mail must be 422, got %d", res.Code)
-		}
-		picker := call("GET", "/pos/business-customers", cashier, nil)
-		if picker.Code != http.StatusOK || !strings.Contains(picker.Body.String(), acme.String()) || strings.Contains(picker.Body.String(), "ap@example.com") {
-			t.Fatalf("the POS picker lists names without contacts: %d: %s", picker.Code, picker.Body.String())
-		}
-	})
+	}
+
+	foreignCustomers := expect(call(
+		http.MethodGet,
+		"/invoices/customers",
+		foreignOwner,
+		nil,
+	), http.StatusOK)
+
+	if strings.Contains(foreignCustomers.Body.String(), acme.String()) {
+		t.Fatal("business customer listing violates tenant isolation")
+	}
+
+	t.Log("Cash drawer and shift fixture")
 
 	var drawer domain.CashDrawer
-	_ = json.Unmarshal(call("POST", "/pos/drawers", owner, map[string]any{"name": "Laci Invoice " + suffix}).Body.Bytes(), &drawer)
+
+	decode(expect(call(
+		http.MethodPost,
+		"/pos/drawers",
+		owner,
+		map[string]string{"name": "Invoice Drawer"},
+	), http.StatusCreated), &drawer)
+
+	if drawer.ID == uuid.Nil {
+		t.Fatal("empty drawer ID")
+	}
+
 	var opened struct {
 		Shift domain.Shift `json:"shift"`
 	}
-	if res := call("POST", "/pos/shifts", cashier, map[string]any{"drawer_id": drawer.ID, "opening_float": 0}); res.Code != http.StatusCreated {
-		t.Fatalf("open shift failed: %d: %s", res.Code, res.Body.String())
-	} else {
-		_ = json.Unmarshal(res.Body.Bytes(), &opened)
+
+	decode(expect(call(
+		http.MethodPost,
+		"/pos/shifts",
+		cashier,
+		map[string]any{
+			"drawer_id":     drawer.ID,
+			"opening_float": 0,
+		},
+	), http.StatusCreated), &opened)
+
+	if opened.Shift.ID == uuid.Nil {
+		t.Fatal("empty shift ID")
 	}
+
 	t.Cleanup(func() {
-		call("POST", fmt.Sprintf("/pos/shifts/%s/force-close", opened.Shift.ID), owner, map[string]any{"reason": "Akhir test invoice"})
+		cleanupCtx, cleanupCancel := context.WithTimeout(
+			context.Background(),
+			10*time.Second,
+		)
+		defer cleanupCancel()
+
+		res, err := request(
+			cleanupCtx,
+			http.MethodPost,
+			fmt.Sprintf("/pos/shifts/%s/force-close", opened.Shift.ID),
+			owner,
+			map[string]string{"reason": "Invoice fixture cleanup"},
+		)
+
+		if err != nil {
+			t.Errorf("close fixture shift: %v", err)
+			return
+		}
+
+		if res.Code < 200 || res.Code >= 300 {
+			t.Errorf("shift cleanup returned %d", res.Code)
+		}
 	})
+
 	newOrder := func() domain.Order {
 		t.Helper()
-		res := call("POST", "/pos/orders", cashier, map[string]any{"idempotency_key": "inv-" + uuid.NewString(), "order_type": "takeaway", "customer_name": "Kantor",
-			"items": []map[string]any{{"product_id": product.ID, "quantity": 1}}})
-		if res.Code != http.StatusCreated {
-			t.Fatalf("create order failed: %d: %s", res.Code, res.Body.String())
-		}
+
 		var out struct {
 			Order domain.Order `json:"order"`
 		}
-		_ = json.Unmarshal(res.Body.Bytes(), &out)
+
+		decode(expect(call(
+			http.MethodPost,
+			"/pos/orders",
+			cashier,
+			map[string]any{
+				"idempotency_key": "invoice-" + uuid.NewString(),
+				"order_type":      "takeaway",
+				"customer_name":   "Synthetic Business Customer",
+				"items": []map[string]any{
+					{
+						"product_id": product.ID,
+						"quantity":   1,
+					},
+				},
+			},
+		), http.StatusCreated), &out)
+
+		if out.Order.ID == uuid.Nil ||
+			out.Order.SubtotalAmount != productPrice {
+			t.Fatal("invalid invoice order fixture")
+		}
+
 		return out.Order
 	}
-	charge := func(orderID uuid.UUID, body map[string]any) *httptest.ResponseRecorder {
-		body["idempotency_key"], body["method"] = "pay-"+uuid.NewString(), "invoice"
-		return call("POST", fmt.Sprintf("/pos/orders/%s/payments", orderID), cashier, body)
+
+	first := newOrder()
+	second := newOrder()
+
+	paymentPath := func(orderID uuid.UUID) string {
+		return "/pos/orders/" + orderID.String() + "/payments"
 	}
 
-	first, second := newOrder(), newOrder()
-	var firstPayment uuid.UUID
-	t.Run("CashierChargesOrdersToAnAccount", func(t *testing.T) {
-		if res := charge(first.ID, map[string]any{}); res.Code < 400 || res.Code >= 500 {
-			t.Fatalf("a charge needs a business customer, got %d", res.Code)
+	chargeBody := func(customerID uuid.UUID, key string) map[string]any {
+		return map[string]any{
+			"idempotency_key":      key,
+			"method":               "invoice",
+			"business_customer_id": customerID,
 		}
-		if res := charge(first.ID, map[string]any{"business_customer_id": uuid.New()}); res.Code < 400 || res.Code >= 500 {
-			t.Fatalf("an unknown customer must be refused, got %d", res.Code)
+	}
+
+	t.Log("Account charging and payment idempotency")
+
+	expectClientError(call(
+		http.MethodPost,
+		paymentPath(first.ID),
+		cashier,
+		map[string]string{
+			"idempotency_key": "missing-customer",
+			"method":          "invoice",
+		},
+	))
+
+	expectClientError(call(
+		http.MethodPost,
+		paymentPath(first.ID),
+		cashier,
+		chargeBody(uuid.New(), "unknown-customer"),
+	))
+
+	expectClientError(call(
+		http.MethodPost,
+		paymentPath(first.ID),
+		cashier,
+		chargeBody(foreignCustomer, "foreign-customer"),
+	))
+
+	firstCharge := chargeBody(acme, "charge-first-"+suffix)
+
+	type chargeResponse struct {
+		Payment struct {
+			ID uuid.UUID `json:"id"`
+		} `json:"payment"`
+	}
+
+	var firstPayment chargeResponse
+
+	decode(expect(call(
+		http.MethodPost,
+		paymentPath(first.ID),
+		cashier,
+		firstCharge,
+	), http.StatusOK), &firstPayment)
+
+	if firstPayment.Payment.ID == uuid.Nil {
+		t.Fatal("empty account payment ID")
+	}
+
+	var replay chargeResponse
+
+	decode(expect(call(
+		http.MethodPost,
+		paymentPath(first.ID),
+		cashier,
+		firstCharge,
+	), http.StatusOK), &replay)
+
+	if replay.Payment.ID != firstPayment.Payment.ID {
+		t.Fatal("idempotent charge created a different payment")
+	}
+
+	expect(call(
+		http.MethodPost,
+		paymentPath(second.ID),
+		cashier,
+		chargeBody(acme, "charge-second-"+suffix),
+	), http.StatusOK)
+
+	assertChargedOrder := func(orderID uuid.UUID) {
+		t.Helper()
+
+		var state struct {
+			Status    string `db:"payment_status"`
+			Payments  int    `db:"payments"`
+			CashMoves int    `db:"cash_moves"`
 		}
-		res := charge(first.ID, map[string]any{"business_customer_id": acme})
-		if res.Code != http.StatusOK {
-			t.Fatalf("charge failed: %d: %s", res.Code, res.Body.String())
-		}
-		var paid struct {
-			Payment struct {
-				ID uuid.UUID `json:"id"`
-			} `json:"payment"`
-		}
-		_ = json.Unmarshal(res.Body.Bytes(), &paid)
-		firstPayment = paid.Payment.ID
-		if res := charge(second.ID, map[string]any{"business_customer_id": acme}); res.Code != http.StatusOK {
-			t.Fatalf("second charge failed: %d: %s", res.Code, res.Body.String())
-		}
-		var status string
-		var cashMoves int
-		inStore(func(tx *sqlx.Tx) error {
-			if err := tx.GetContext(ctx, &status, `SELECT payment_status FROM orders WHERE store_id = $1 AND id = $2`, storeID, first.ID); err != nil {
-				return err
-			}
-			return tx.GetContext(ctx, &cashMoves, `SELECT COUNT(*) FROM cash_movements WHERE store_id = $1 AND order_id = $2`, storeID, first.ID)
+
+		inStore(storeA.ID, func(tx *sqlx.Tx) error {
+			return tx.GetContext(ctx, &state, `
+				SELECT
+					o.payment_status,
+					(
+						SELECT COUNT(*)
+						FROM payments p
+						WHERE p.store_id = o.store_id
+						  AND p.order_id = o.id
+					) AS payments,
+					(
+						SELECT COUNT(*)
+						FROM cash_movements c
+						WHERE c.store_id = o.store_id
+						  AND c.order_id = o.id
+					) AS cash_moves
+				FROM orders o
+				WHERE o.store_id = $1
+				  AND o.id = $2
+			`, storeA.ID, orderID)
 		})
-		if status != "paid" || cashMoves != 0 {
-			t.Fatalf("a charged order counts as paid and touches no cash: %s, %d moves", status, cashMoves)
+
+		if state.Status != "paid" ||
+			state.Payments != 1 ||
+			state.CashMoves != 0 {
+			t.Fatalf("invalid account charge state: %+v", state)
 		}
-		pending := call("GET", "/invoices/uninvoiced-orders?business_customer_id="+acme.String(), owner, nil)
-		if !strings.Contains(pending.Body.String(), first.ID.String()) || !strings.Contains(pending.Body.String(), second.ID.String()) {
-			t.Fatalf("both charged orders wait to be billed: %s", pending.Body.String())
-		}
-	})
+	}
+
+	assertChargedOrder(first.ID)
+	assertChargedOrder(second.ID)
+
+	uninvoicedPath := "/invoices/uninvoiced-orders?business_customer_id=" +
+		acme.String()
+
+	pending := expect(call(
+		http.MethodGet,
+		uninvoicedPath,
+		owner,
+		nil,
+	), http.StatusOK)
+
+	if !strings.Contains(pending.Body.String(), first.ID.String()) ||
+		!strings.Contains(pending.Body.String(), second.ID.String()) {
+		t.Fatal("charged orders missing from uninvoiced queue")
+	}
+
+	t.Log("Invoice issuance and concurrent duplicate protection")
 
 	type invoice struct {
-		ID         uuid.UUID `json:"id"`
-		Total      int64     `json:"total_amount"`
-		Paid       int64     `json:"paid_amount"`
-		Remaining  int64     `json:"remaining"`
-		DueDate    string    `json:"due_date"`
-		Overdue    bool      `json:"overdue"`
-		IssuedAt   time.Time `json:"issued_at"`
-		OrderLines []struct {
+		ID        uuid.UUID `json:"id"`
+		Total     int64     `json:"total_amount"`
+		Paid      int64     `json:"paid_amount"`
+		Remaining int64     `json:"remaining"`
+		DueDate   string    `json:"due_date"`
+		Overdue   bool      `json:"overdue"`
+		IssuedAt  time.Time `json:"issued_at"`
+		Orders    []struct {
 			ID uuid.UUID `json:"id"`
 		} `json:"orders"`
 	}
+
+	expect(call(
+		http.MethodPost,
+		"/invoices",
+		owner,
+		map[string]any{
+			"business_customer_id": other,
+			"order_ids":            []uuid.UUID{first.ID},
+		},
+	), http.StatusUnprocessableEntity)
+
+	// Execute identical requests simultaneously without calling
+	// testing.T.Fatal from worker goroutines.
+	concurrentRequests := func(
+		method, path, auth string,
+		body any,
+	) []*httptest.ResponseRecorder {
+		t.Helper()
+
+		type outcome struct {
+			response *httptest.ResponseRecorder
+			err      error
+		}
+
+		const attempts = 2
+
+		start := make(chan struct{})
+		results := make(chan outcome, attempts)
+
+		var wg sync.WaitGroup
+
+		for range attempts {
+			wg.Add(1)
+
+			go func() {
+				defer wg.Done()
+
+				<-start
+
+				res, err := request(ctx, method, path, auth, body)
+
+				results <- outcome{
+					response: res,
+					err:      err,
+				}
+			}()
+		}
+
+		close(start)
+		wg.Wait()
+		close(results)
+
+		responses := make(
+			[]*httptest.ResponseRecorder,
+			0,
+			attempts,
+		)
+
+		for result := range results {
+			if result.err != nil {
+				t.Fatalf("concurrent request failed: %v", result.err)
+			}
+
+			if result.response == nil {
+				t.Fatal("concurrent request returned nil response")
+			}
+
+			responses = append(responses, result.response)
+		}
+
+		return responses
+	}
+
+	invoiceBody := map[string]any{
+		"business_customer_id": acme,
+		"order_ids":            []uuid.UUID{first.ID, second.ID},
+		"note":                 "Synthetic catering invoice",
+	}
+
 	var bill invoice
-	t.Run("OwnerBillsChargedOrdersOnOneInvoice", func(t *testing.T) {
-		if res := call("POST", "/invoices", owner, map[string]any{"business_customer_id": other, "order_ids": []uuid.UUID{first.ID}}); res.Code != http.StatusUnprocessableEntity {
-			t.Fatalf("another customer's order must be 422, got %d", res.Code)
+
+	issued := 0
+	rejected := 0
+
+	for _, res := range concurrentRequests(
+		http.MethodPost,
+		"/invoices",
+		owner,
+		invoiceBody,
+	) {
+		switch res.Code {
+		case http.StatusCreated:
+			issued++
+			decode(res, &bill)
+
+		case http.StatusConflict,
+			http.StatusUnprocessableEntity:
+			rejected++
+
+		default:
+			t.Errorf("unexpected invoice issuance status: %d", res.Code)
 		}
-		res := call("POST", "/invoices", owner, map[string]any{"business_customer_id": acme, "order_ids": []uuid.UUID{first.ID, second.ID}, "note": "Rapat"})
-		if res.Code != http.StatusCreated {
-			t.Fatalf("create invoice failed: %d: %s", res.Code, res.Body.String())
-		}
-		_ = json.Unmarshal(res.Body.Bytes(), &bill)
-		if bill.Total != first.TotalAmount+second.TotalAmount || bill.Remaining != bill.Total || len(bill.OrderLines) != 2 || bill.Overdue {
-			t.Fatalf("unexpected invoice: %+v", bill)
-		}
-		due, err := time.Parse(time.DateOnly, bill.DueDate)
-		if days := due.Sub(bill.IssuedAt.Truncate(24*time.Hour)).Hours() / 24; err != nil || days < 29 || days > 31 {
-			t.Fatalf("due date follows the 30-day terms: %s (%v days, %v)", bill.DueDate, days, err)
-		}
-		if res := call("POST", "/invoices", owner, map[string]any{"business_customer_id": acme, "order_ids": []uuid.UUID{first.ID}}); res.Code != http.StatusUnprocessableEntity {
-			t.Fatalf("an order is billed once, got %d", res.Code)
-		}
+	}
+
+	if issued != 1 || rejected != 1 || bill.ID == uuid.Nil {
+		t.Fatal("concurrent issuance did not enforce unique order billing")
+	}
+
+	if bill.Total != first.TotalAmount+second.TotalAmount ||
+		bill.Paid != 0 ||
+		bill.Remaining != bill.Total ||
+		len(bill.Orders) != 2 ||
+		bill.Overdue ||
+		bill.IssuedAt.IsZero() {
+		t.Fatal("invalid newly issued invoice")
+	}
+
+	orderIDs := make(map[uuid.UUID]struct{})
+
+	for _, row := range bill.Orders {
+		orderIDs[row.ID] = struct{}{}
+	}
+
+	if _, exists := orderIDs[first.ID]; !exists {
+		t.Fatal("invoice omitted first order")
+	}
+
+	if _, exists := orderIDs[second.ID]; !exists {
+		t.Fatal("invoice omitted second order")
+	}
+
+	// Calculate due dates using calendar days in the store timezone,
+	// rather than truncating UTC timestamps into 24-hour intervals.
+	var timezone string
+
+	inStore(storeA.ID, func(tx *sqlx.Tx) error {
+		return tx.GetContext(ctx, &timezone, `
+			SELECT timezone
+			FROM stores
+			WHERE id = $1
+		`, storeA.ID)
 	})
 
-	t.Run("ChargedOrderCannotBeRefunded", func(t *testing.T) {
-		res := call("POST", fmt.Sprintf("/pos/orders/%s/payments/%s/refund", first.ID, firstPayment), cashier,
-			map[string]any{"reason": "Salah", "pin": "482913", "restore_stock": true})
-		if res.Code != http.StatusConflict {
-			t.Fatalf("a charge took no money to refund: %d: %s", res.Code, res.Body.String())
+	location, err := time.LoadLocation(timezone)
+	if err != nil {
+		t.Fatalf("invalid store timezone: %v", err)
+	}
+
+	expectedDue := bill.IssuedAt.
+		In(location).
+		AddDate(0, 0, paymentTerms).
+		Format(time.DateOnly)
+
+	if _, err := time.Parse(time.DateOnly, bill.DueDate); err != nil {
+		t.Fatalf("invalid invoice due date: %v", err)
+	}
+
+	if bill.DueDate != expectedDue {
+		t.Fatalf("due date = %s, want %s", bill.DueDate, expectedDue)
+	}
+
+	expect(call(
+		http.MethodPost,
+		"/invoices",
+		owner,
+		invoiceBody,
+	), http.StatusUnprocessableEntity)
+
+	billedQueue := expect(call(
+		http.MethodGet,
+		uninvoicedPath,
+		owner,
+		nil,
+	), http.StatusOK)
+
+	if strings.Contains(billedQueue.Body.String(), first.ID.String()) ||
+		strings.Contains(billedQueue.Body.String(), second.ID.String()) {
+		t.Fatal("issued orders remain eligible for invoicing")
+	}
+
+	path := "/invoices/" + bill.ID.String()
+
+	loadInvoice := func() invoice {
+		t.Helper()
+
+		var current invoice
+
+		decode(expect(call(
+			http.MethodGet,
+			path,
+			owner,
+			nil,
+		), http.StatusOK), &current)
+
+		if current.ID != bill.ID || current.Total != bill.Total {
+			t.Fatal("invoice identity or original amount changed")
 		}
+
+		if current.Paid < 0 ||
+			current.Remaining < 0 ||
+			current.Paid+current.Remaining != current.Total {
+			t.Fatal("invoice balance invariant violated")
+		}
+
+		return current
+	}
+
+	t.Log("Invoice authorization and IDOR protection")
+
+	for _, endpoint := range []string{
+		path,
+		path + "/pdf",
+	} {
+		expect(call(
+			http.MethodGet,
+			endpoint,
+			cashier,
+			nil,
+		), http.StatusForbidden)
+
+		expect(call(
+			http.MethodGet,
+			endpoint,
+			foreignOwner,
+			nil,
+		), http.StatusNotFound)
+	}
+
+	expect(call(
+		http.MethodPost,
+		path+"/payments",
+		cashier,
+		map[string]any{
+			"amount": 1000,
+			"method": "transfer",
+		},
+	), http.StatusForbidden)
+
+	expect(call(
+		http.MethodPost,
+		path+"/payments",
+		foreignOwner,
+		map[string]any{
+			"amount": 1000,
+			"method": "transfer",
+		},
+	), http.StatusNotFound)
+
+	foreignInvoices := expect(call(
+		http.MethodGet,
+		"/invoices",
+		foreignOwner,
+		nil,
+	), http.StatusOK)
+
+	if strings.Contains(foreignInvoices.Body.String(), bill.ID.String()) {
+		t.Fatal("invoice listing exposes foreign tenant records")
+	}
+
+	current := loadInvoice()
+
+	if current.Paid != 0 || current.Remaining != bill.Total {
+		t.Fatal("unauthorized invoice payment changed its balance")
+	}
+
+	t.Log("Account charge refund guard")
+
+	expect(call(
+		http.MethodPost,
+		fmt.Sprintf(
+			"/pos/orders/%s/payments/%s/refund",
+			first.ID,
+			firstPayment.Payment.ID,
+		),
+		cashier,
+		map[string]any{
+			"reason":        "Synthetic refund attempt",
+			"pin":           testPIN,
+			"restore_stock": true,
+		},
+	), http.StatusConflict)
+
+	assertChargedOrder(first.ID)
+
+	current = loadInvoice()
+
+	if current.Paid != 0 || current.Remaining != bill.Total {
+		t.Fatal("rejected refund modified invoice balance")
+	}
+
+	t.Log("Invoice payment validation and instalments")
+
+	for _, amount := range []int64{
+		-1,
+		0,
+		bill.Total + 1,
+	} {
+		expectClientError(call(
+			http.MethodPost,
+			path+"/payments",
+			owner,
+			map[string]any{
+				"amount": amount,
+				"method": "transfer",
+			},
+		))
+	}
+
+	expect(call(
+		http.MethodPost,
+		path+"/payments",
+		owner,
+		map[string]any{
+			"amount": 1000,
+			"method": "cek",
+		},
+	), http.StatusUnprocessableEntity)
+
+	current = loadInvoice()
+
+	if current.Paid != 0 || current.Remaining != bill.Total {
+		t.Fatal("invalid instalments modified the invoice")
+	}
+
+	const instalmentAmount int64 = 10000
+
+	var partial invoice
+
+	decode(expect(call(
+		http.MethodPost,
+		path+"/payments",
+		owner,
+		map[string]any{
+			"amount":    instalmentAmount,
+			"method":    "transfer",
+			"reference": "TRF-" + suffix,
+		},
+	), http.StatusCreated), &partial)
+
+	if partial.Paid != instalmentAmount ||
+		partial.Remaining != bill.Total-instalmentAmount {
+		t.Fatal("incorrect partial invoice payment")
+	}
+
+	current = loadInvoice()
+
+	if current.Paid != partial.Paid ||
+		current.Remaining != partial.Remaining {
+		t.Fatal("partial payment was not persisted")
+	}
+
+	open := expect(call(
+		http.MethodGet,
+		"/invoices?status=open",
+		owner,
+		nil,
+	), http.StatusOK)
+
+	if !strings.Contains(open.Body.String(), bill.ID.String()) {
+		t.Fatal("partially paid invoice missing from open list")
+	}
+
+	t.Log("Concurrent final payment and overpayment prevention")
+
+	finalPayment := map[string]any{
+		"amount":    partial.Remaining,
+		"method":    "qris",
+		"reference": "QRIS-" + suffix,
+	}
+
+	acceptedPayments := 0
+	rejectedPayments := 0
+
+	for _, res := range concurrentRequests(
+		http.MethodPost,
+		path+"/payments",
+		owner,
+		finalPayment,
+	) {
+		switch res.Code {
+		case http.StatusCreated:
+			acceptedPayments++
+
+		case http.StatusConflict,
+			http.StatusUnprocessableEntity:
+			rejectedPayments++
+
+		default:
+			t.Errorf("unexpected final payment status: %d", res.Code)
+		}
+	}
+
+	if acceptedPayments != 1 || rejectedPayments != 1 {
+		t.Fatal("concurrent final payment violated invoice balance")
+	}
+
+	paid := loadInvoice()
+
+	if paid.Paid != bill.Total || paid.Remaining != 0 {
+		t.Fatal("invoice was not fully settled")
+	}
+
+	expectClientError(call(
+		http.MethodPost,
+		path+"/payments",
+		owner,
+		map[string]any{
+			"amount": 1,
+			"method": "transfer",
+		},
+	))
+
+	afterExtraPayment := loadInvoice()
+
+	if afterExtraPayment.Paid != bill.Total ||
+		afterExtraPayment.Remaining != 0 {
+		t.Fatal("payment against settled invoice changed balance")
+	}
+
+	open = expect(call(
+		http.MethodGet,
+		"/invoices?status=open",
+		owner,
+		nil,
+	), http.StatusOK)
+
+	if strings.Contains(open.Body.String(), bill.ID.String()) {
+		t.Fatal("settled invoice remains in open list")
+	}
+
+	paidList := expect(call(
+		http.MethodGet,
+		"/invoices?status=paid",
+		owner,
+		nil,
+	), http.StatusOK)
+
+	if !strings.Contains(paidList.Body.String(), bill.ID.String()) {
+		t.Fatal("settled invoice missing from paid list")
+	}
+
+	// The selected payment methods are non-cash accounting records.
+	// They must not add physical cash movements to the original orders.
+	assertChargedOrder(first.ID)
+	assertChargedOrder(second.ID)
+
+	t.Log("PDF output and audit integrity")
+
+	pdf := expect(call(
+		http.MethodGet,
+		path+"/pdf",
+		owner,
+		nil,
+	), http.StatusOK)
+
+	contentType, _, err := mime.ParseMediaType(
+		pdf.Header().Get("Content-Type"),
+	)
+	if err != nil || contentType != "application/pdf" {
+		t.Fatal("invalid invoice PDF content type")
+	}
+
+	if !bytes.HasPrefix(pdf.Body.Bytes(), []byte("%PDF-")) {
+		t.Fatal("invoice PDF has an invalid file signature")
+	}
+
+	var audit struct {
+		Issued   int `db:"issued_count"`
+		Payments int `db:"payment_count"`
+	}
+
+	inStore(storeA.ID, func(tx *sqlx.Tx) error {
+		return tx.GetContext(ctx, &audit, `
+			SELECT
+				COUNT(*) FILTER (
+					WHERE action = 'INVOICE_ISSUED'
+				) AS issued_count,
+				COUNT(*) FILTER (
+					WHERE action = 'INVOICE_PAYMENT_RECORDED'
+				) AS payment_count
+			FROM audit_logs
+			WHERE store_id = $1
+			  AND reference_id = $2
+		`, storeA.ID, bill.ID.String())
 	})
 
-	t.Run("InstalmentsAndPDF", func(t *testing.T) {
-		path := "/invoices/" + bill.ID.String()
-		if res := call("POST", path+"/payments", owner, map[string]any{"amount": bill.Total + 1, "method": "transfer"}); res.Code != http.StatusUnprocessableEntity {
-			t.Fatalf("overpaying must be 422, got %d", res.Code)
-		}
-		if res := call("POST", path+"/payments", owner, map[string]any{"amount": 1000, "method": "cek"}); res.Code != http.StatusUnprocessableEntity {
-			t.Fatalf("an unknown method must be 422, got %d", res.Code)
-		}
-		res := call("POST", path+"/payments", owner, map[string]any{"amount": 10000, "method": "transfer", "reference": "TRF-1"})
-		var after invoice
-		_ = json.Unmarshal(res.Body.Bytes(), &after)
-		if res.Code != http.StatusCreated || after.Paid != 10000 || after.Remaining != bill.Total-10000 {
-			t.Fatalf("instalment failed: %d: %s", res.Code, res.Body.String())
-		}
-		if open := call("GET", "/invoices?status=open", owner, nil); !strings.Contains(open.Body.String(), bill.ID.String()) {
-			t.Fatalf("a part-paid invoice is open: %s", open.Body.String())
-		}
-		if res := call("POST", path+"/payments", owner, map[string]any{"amount": after.Remaining, "method": "qris"}); res.Code != http.StatusCreated {
-			t.Fatalf("final payment failed: %d: %s", res.Code, res.Body.String())
-		}
-		if open := call("GET", "/invoices?status=open", owner, nil); strings.Contains(open.Body.String(), bill.ID.String()) {
-			t.Fatal("a fully paid invoice is no longer open")
-		}
-		if paid := call("GET", "/invoices?status=paid", owner, nil); !strings.Contains(paid.Body.String(), bill.ID.String()) {
-			t.Fatalf("a fully paid invoice is listed as paid: %s", paid.Body.String())
-		}
-		pdf := call("GET", path+"/pdf", owner, nil)
-		if pdf.Code != http.StatusOK || pdf.Header().Get("Content-Type") != "application/pdf" || !bytes.HasPrefix(pdf.Body.Bytes(), []byte("%PDF-")) {
-			t.Fatalf("pdf failed: %d %s", pdf.Code, pdf.Header().Get("Content-Type"))
-		}
-		var audits int
-		inStore(func(tx *sqlx.Tx) error {
-			return tx.GetContext(ctx, &audits, `SELECT COUNT(*) FROM audit_logs WHERE store_id = $1 AND reference_id = $2
-				AND action IN ('INVOICE_ISSUED', 'INVOICE_PAYMENT_RECORDED')`, storeID, bill.ID.String())
-		})
-		if audits != 3 {
-			t.Fatalf("expected 3 invoice audits, got %d", audits)
-		}
-	})
+	if audit.Issued != 1 || audit.Payments != 2 {
+		t.Fatalf(
+			"unexpected invoice audits: issued=%d payments=%d",
+			audit.Issued,
+			audit.Payments,
+		)
+	}
 }

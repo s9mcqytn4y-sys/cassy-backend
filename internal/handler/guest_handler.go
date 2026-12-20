@@ -115,12 +115,12 @@ func (h *GuestHandler) StartSession(c *gin.Context) {
 // allowSession counts one session start for the table and the IP; false when either limit is spent.
 func (h *GuestHandler) allowSession(ip, tableToken string) bool {
 	table := ip + "|" + tableToken
-	if h.sessionsPerIP.Blocked(ip) || h.sessionsPerTable.Blocked(table) {
+	if h.sessionsPerIP.Blocked(ip) || !h.sessionsPerTable.TryRecord(table) {
 		return false
 	}
-	h.sessionsPerIP.RecordFailure(ip)
-	h.sessionsPerTable.RecordFailure(table)
-	return true
+	// Table rejections must not use the shared IP budget. If the IP fills
+	// concurrently, keep the table reservation and reject this request.
+	return h.sessionsPerIP.TryRecord(ip)
 }
 
 // RequireGuest authenticates the guest cookie; mutating requests also need X-CSRF-Protection: 1.
@@ -204,11 +204,10 @@ func (h *GuestHandler) InitiatePayment(c *gin.Context) {
 		return
 	}
 	key := currentGuest(c).SessionID.String()
-	if h.paymentsPerGuest.Blocked(key) {
+	if !h.paymentsPerGuest.TryRecord(key) {
 		authError(c, http.StatusTooManyRequests, "TOO_MANY_REQUESTS", "Terlalu banyak percobaan pembayaran. Coba lagi beberapa menit lagi.")
 		return
 	}
-	h.paymentsPerGuest.RecordFailure(key)
 	// Any callback_url in the body is ignored on purpose: the return link is built from the guest's own table.
 	var req struct {
 		IdempotencyKey string `json:"idempotency_key"`
@@ -310,11 +309,10 @@ func (h *GuestHandler) PaySplitShare(c *gin.Context) {
 		return
 	}
 	ip := c.ClientIP()
-	if h.sharePayPerIP.Blocked(ip) {
+	if !h.sharePayPerIP.TryRecord(ip) {
 		authError(c, http.StatusTooManyRequests, "TOO_MANY_REQUESTS", "Terlalu banyak percobaan. Coba lagi beberapa menit lagi.")
 		return
 	}
-	h.sharePayPerIP.RecordFailure(ip)
 	var req struct {
 		IdempotencyKey string `json:"idempotency_key"`
 		Method         string `json:"method"`

@@ -12,12 +12,14 @@ info:
     email: admin@abbdullaziz.online
 servers:
   - url: http://localhost:8080
-    description: Local Development API Server
-  - url: https://demo.abbdullaziz.online
+    description: Local development API
+  - url: http://127.0.0.1:18089
+    description: Local development API through Nginx
+  - url: https://api.abbdullaziz.online
     description: Live Staging Demo Server (Cloudflare Tunnel)
 tags:
   - name: Health
-    description: Liveness and readiness probes for Docker Compose and Nginx
+    description: Liveness and readiness probes for Podman and Nginx
   - name: Catalog
     description: Public and staff menu catalog, modifier groups, and 1-level sub-addons
   - name: Orders
@@ -812,17 +814,54 @@ paths:
         "404": {$ref: "#/components/responses/NotFound"}
         "409": {$ref: "#/components/responses/Conflict"}
         "422": {$ref: "#/components/responses/ValidationFailed"}
-  /api/v1/inventory/purchase-orders/{id}/{action}:
+  /api/v1/inventory/purchase-orders/{id}/send:
     post:
       tags: [Catalog]
-      operationId: transitionPurchaseOrder
-      summary: send (draft), cancel (draft or sent) or close (partial, stop waiting for the rest); audited
+      operationId: sendPurchaseOrder
+      summary: Send a draft purchase order
       x-implementation-status: implemented
       security:
         - BearerStaffJWT: []
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
-        - {name: action, in: path, required: true, schema: {type: string, enum: [send, cancel, close]}}
+      responses:
+        "200":
+          description: New state
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PurchaseOrder"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+  /api/v1/inventory/purchase-orders/{id}/cancel:
+    post:
+      tags: [Catalog]
+      operationId: cancelPurchaseOrder
+      summary: Cancel a draft or sent purchase order
+      x-implementation-status: implemented
+      security:
+        - BearerStaffJWT: []
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "200":
+          description: New state
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PurchaseOrder"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+  /api/v1/inventory/purchase-orders/{id}/close:
+    post:
+      tags: [Catalog]
+      operationId: closePurchaseOrder
+      summary: Close a partially received purchase order
+      x-implementation-status: implemented
+      security:
+        - BearerStaffJWT: []
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
       responses:
         "200":
           description: New state
@@ -3061,9 +3100,8 @@ paths:
                   status:
                     type: string
                   cashier_requested_at:
-                    type: string
+                    type: [string, "null"]
                     format: date-time
-                    nullable: true
                   hide_powered_by_badge:
                     type: boolean
                   multi_payment_enabled:
@@ -3747,6 +3785,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/XReport"
+        "404": {$ref: "#/components/responses/NotFound"}
 
   /api/v1/pos/shifts/{shift_id}/z-report:
     get:
@@ -3770,6 +3809,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ZReport"
+        "404": {$ref: "#/components/responses/NotFound"}
 
   /api/v1/pos/tabs:
     post:
@@ -4650,7 +4690,7 @@ paths:
                 idempotency_key:
                   type: string
                   maxLength: 100
-                  description: Required with lines; a retry with the same key returns is_idempotent_replay without refunding again.
+                  description: Required with lines. A matching retry returns is_idempotent_replay. Reuse for a different payment, method, reason or item selection returns 409 IDEMPOTENCY_CONFLICT.
                 bank_name:
                   type: string
                   maxLength: 100
@@ -5193,6 +5233,31 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+  /api/v1/device/profile:
+    get:
+      tags: [Devices]
+      operationId: getDeviceProfile
+      summary: Get the paired device role, queue prefix, and feature flags
+      security:
+        - DeviceCredential: []
+      responses:
+        "200":
+          description: Paired device profile
+          headers:
+            Cache-Control:
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [device_role, device_prefix, features]
+                properties:
+                  device_role: {$ref: "#/components/schemas/DeviceRole"}
+                  device_prefix: {type: string}
+                  features:
+                    type: object
+                    additionalProperties: {type: boolean}
+        "401": {$ref: "#/components/responses/Unauthorized"}
   /api/v1/device/catalog:
     get:
       security:
@@ -6472,6 +6537,30 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           description: Already done or cancelled
+  /api/v1/store/service-requests/{id}/cancel:
+    post:
+      tags: [Staff]
+      operationId: cancelServiceRequest
+      summary: Dismiss an open or acknowledged request and temporarily mute the table
+      x-implementation-status: implemented
+      security:
+        - BearerStaffJWT: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        "200":
+          description: Cancelled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Already done or cancelled
   /api/v1/public/guest/service-request-templates:
     get:
       tags: [Guest]
@@ -7648,6 +7737,41 @@ paths:
         "200":
           description: Stored and validated BYOK credential metadata
 
+  /api/v1/store/integrations/klikit:
+    get:
+      tags: [SaaS Governance]
+      operationId: getStoreKlikitConfig
+      summary: Get the store's Klikit webhook settings
+      security:
+        - BearerStaffJWT: []
+      responses:
+        "200": {$ref: "#/components/responses/KlikitConfig"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+    put:
+      tags: [SaaS Governance]
+      operationId: updateStoreKlikitConfig
+      summary: Update the store's Klikit webhook settings
+      security:
+        - BearerStaffJWT: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [is_enabled]
+              properties:
+                is_enabled: {type: boolean}
+                webhook_secret:
+                  type: string
+                  writeOnly: true
+                  description: Omit or leave empty to keep the existing secret.
+      responses:
+        "200": {$ref: "#/components/responses/KlikitConfig"}
+        "400": {description: Invalid request body}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
   /api/v1/store/cms:
     get:
       tags: [SaaS Governance]
@@ -8040,6 +8164,27 @@ components:
         enum: ["1"]
 
   responses:
+    Unauthorized:
+      description: Missing, expired, or invalid credentials
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+    KlikitConfig:
+      description: Store configuration with the webhook secret masked
+      headers:
+        Cache-Control:
+          schema: {type: string, const: no-store}
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [store_id, is_enabled, webhook_secret_masked, webhook_url, updated_at]
+            properties:
+              store_id: {type: string, format: uuid}
+              is_enabled: {type: boolean}
+              webhook_secret_masked: {type: string}
+              webhook_url: {type: string}
+              updated_at: {type: string, format: date-time}
     InvalidJSON:
       description: Malformed JSON body (`INVALID_JSON`)
       content:

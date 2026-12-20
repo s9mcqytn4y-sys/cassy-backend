@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -231,9 +232,15 @@ func ValidateSplitAllocations(orderTotal int64, orderItems []OrderItem, splits [
 	allocatedQty := make(map[uuid.UUID]int, len(orderItems))
 
 	var sumSplitTotals int64
+	var hasItemSplit bool
+	validModes := ValidSplitModes()
 	seenSplitNumbers := make(map[int]bool, len(splits))
 
 	for _, sp := range splits {
+		if !slices.Contains(validModes, sp.SplitMode) {
+			return fmt.Errorf("split #%d has invalid split_mode %q", sp.SplitNumber, sp.SplitMode)
+		}
+		hasItemSplit = hasItemSplit || sp.SplitMode == SplitModeByItem
 		if sp.SplitNumber <= 0 {
 			return fmt.Errorf("split_number must be positive, got %d", sp.SplitNumber)
 		}
@@ -277,6 +284,14 @@ func ValidateSplitAllocations(orderTotal int64, orderItems []OrderItem, splits [
 		if sp.SplitMode == SplitModeByItem && len(sp.Items) > 0 && itemAllocSum != sp.SubtotalAmount {
 			return fmt.Errorf("split #%d by_item allocated sum (%d) does not match split subtotal_amount (%d)",
 				sp.SplitNumber, itemAllocSum, sp.SubtotalAmount)
+		}
+	}
+
+	if hasItemSplit {
+		for _, item := range orderItems {
+			if allocatedQty[item.ID] != item.Quantity {
+				return fmt.Errorf("order_item_id %s allocation does not match purchased quantity", item.ID)
+			}
 		}
 	}
 

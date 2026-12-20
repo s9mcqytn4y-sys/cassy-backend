@@ -13,8 +13,9 @@ import (
 
 const (
 	defaultPoolSize = 8
-	dialTimeout     = 120 * time.Millisecond
-	cmdTimeout      = 150 * time.Millisecond
+	dialTimeout     = 250 * time.Millisecond
+	cmdTimeout      = 250 * time.Millisecond
+	poolWait        = 500 * time.Millisecond
 )
 
 // Pool maintains a bounded pool of lightweight RESP TCP connections without external dependencies.
@@ -23,6 +24,8 @@ type Pool struct {
 	mu     sync.Mutex
 	closed bool
 	idle   chan net.Conn
+	active chan struct{}
+	done   chan struct{}
 }
 
 // New creates a Pool for addr (host:port). Returns nil if addr is empty.
@@ -32,47 +35,59 @@ func New(addr string) *Pool {
 		return nil
 	}
 	return &Pool{
-		addr: trimmed,
-		idle: make(chan net.Conn, defaultPoolSize),
+		addr:   trimmed,
+		idle:   make(chan net.Conn, defaultPoolSize),
+		active: make(chan struct{}, defaultPoolSize),
+		done:   make(chan struct{}),
 	}
 }
 
 func (p *Pool) acquire() (net.Conn, bool, error) {
+	select {
+	case p.active <- struct{}{}:
+	default:
+		timer := time.NewTimer(poolWait)
+		defer timer.Stop()
+		select {
+		case p.active <- struct{}{}:
+		case <-p.done:
+			return nil, false, net.ErrClosed
+		case <-timer.C:
+			return nil, false, fmt.Errorf("Redis connection pool busy")
+		}
+	}
+
 	p.mu.Lock()
-	closed := p.closed
-	p.mu.Unlock()
-	if closed {
+	if p.closed {
+		p.mu.Unlock()
+		<-p.active
 		return nil, false, net.ErrClosed
 	}
 	select {
 	case conn := <-p.idle:
+		p.mu.Unlock()
 		return conn, true, nil
 	default:
-		conn, err := net.DialTimeout("tcp", p.addr, dialTimeout)
-		return conn, false, err
+		p.mu.Unlock()
 	}
+	conn, err := net.DialTimeout("tcp", p.addr, dialTimeout)
+	if err != nil {
+		<-p.active
+	}
+	return conn, false, err
 }
 
 func (p *Pool) release(conn net.Conn, ok bool) {
-	if conn == nil {
-		return
-	}
-	if !ok {
-		_ = conn.Close()
-		return
-	}
+	defer func() { <-p.active }()
 	p.mu.Lock()
-	closed := p.closed
-	p.mu.Unlock()
-	if closed {
-		_ = conn.Close()
+	if ok && !p.closed {
+		// One slot is held by conn, so the idle queue always has space.
+		p.idle <- conn
+		p.mu.Unlock()
 		return
 	}
-	select {
-	case p.idle <- conn:
-	default:
-		_ = conn.Close()
-	}
+	p.mu.Unlock()
+	_ = conn.Close()
 }
 
 // Close closes all idle pooled sockets.
@@ -86,8 +101,9 @@ func (p *Pool) Close() {
 		return
 	}
 	p.closed = true
-	p.mu.Unlock()
+	close(p.done)
 	close(p.idle)
+	p.mu.Unlock()
 	for conn := range p.idle {
 		_ = conn.Close()
 	}

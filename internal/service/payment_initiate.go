@@ -81,6 +81,12 @@ func (s *PaymentService) initiateDirectCashierPayment(
 ) (*InitiatePaymentResult, error) {
 	var result *InitiatePaymentResult
 	err := database.WithTenantTx(ctx, s.db, trustedStoreID, func(tx *sqlx.Tx) error {
+		// A missing payment row cannot be locked. Serializing the key makes a
+		// simultaneous retry see the first committed tender before checking payable state.
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(
+			hashtextextended('payment:' || $1::text || ':' || $2, 0))`, trustedStoreID, input.IdempotencyKey); err != nil {
+			return fmt.Errorf("lock payment idempotency key: %w", err)
+		}
 		var err error
 		result, err = s.directCashierPaymentTx(ctx, tx, trustedStoreID, input)
 		return err
