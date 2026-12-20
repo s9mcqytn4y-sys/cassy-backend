@@ -132,7 +132,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq podman postgresql-client
           init_script="$RUNNER_TEMP/InitCassyRoles.sh"
-          gh api 'repos/s9mcqytn4y-sys/cassy-docker/contents/Postgres/InitCassyRoles.sh?ref=7f1ff302568bb2de410ff858ecc8b9b70de759d5' \
+          gh api 'repos/s9mcqytn4y-sys/cassy-podman/contents/Postgres/InitCassyRoles.sh?ref=7f1ff302568bb2de410ff858ecc8b9b70de759d5' \
             --jq '.content' | base64 --decode > "$init_script"
           printf 'INIT_SCRIPT=%s\n' "$init_script" >> "$GITHUB_ENV"
           podman run -d --name "$PG_CONTAINER" --tmpfs /var/lib/postgresql -p 127.0.0.1:55432:5432 \
