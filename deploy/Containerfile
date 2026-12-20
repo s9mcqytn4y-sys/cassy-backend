@@ -1,0 +1,103 @@
+# =============================================================================
+# Cassy by AzureDevID
+# Backend API & Database Migrator
+#
+# Build strategy:
+#   - Multi-stage build
+#   - CGO-disabled Go binaries
+#   - Dependency and compilation caches
+#   - Multi-platform build support
+#   - Non-root runtime
+# =============================================================================
+
+ARG GO_VERSION=1.27.5
+ARG ALPINE_VERSION=3.24
+
+
+# =============================================================================
+# Stage 1: Build
+# =============================================================================
+
+FROM docker.io/library/golang:${GO_VERSION}-alpine AS builder
+
+
+WORKDIR /build
+
+ENV CGO_ENABLED=0 \
+  GOTOOLCHAIN=local
+
+RUN apk add --no-cache \
+  ca-certificates \
+  git \
+  tzdata
+
+# Cache dependencies independently of application source changes.
+COPY go.mod go.sum ./
+
+RUN --mount=type=cache,target=/go/pkg/mod \
+  go mod download \
+  && go mod verify
+
+COPY . .
+
+# Compile the API server and migration CLI.
+RUN --mount=type=cache,target=/go/pkg/mod \
+  --mount=type=cache,target=/root/.cache/go-build \
+  go build \
+  -mod=readonly \
+  -trimpath \
+  -buildvcs=false \
+  -ldflags="-s -w" \
+  -o /out/cassy-api \
+  ./cmd/api \
+  && go build \
+  -mod=readonly \
+  -trimpath \
+  -buildvcs=false \
+  -ldflags="-s -w" \
+  -o /out/cassy-migrate \
+  ./cmd/migrate
+
+
+# =============================================================================
+# Stage 2: Runtime
+# =============================================================================
+
+FROM docker.io/library/alpine:${ALPINE_VERSION} AS runtime
+
+LABEL org.opencontainers.image.title="Cassy Backend" \
+  org.opencontainers.image.description="Cassy API and PostgreSQL Migration CLI" \
+  org.opencontainers.image.vendor="AzureDevID"
+
+ENV TZ=Asia/Jakarta
+
+RUN apk add --no-cache \
+  ca-certificates \
+  tzdata \
+  curl \
+  && addgroup -S -g 10001 cassy \
+  && adduser -S -D -H -u 10001 -G cassy cassy
+
+WORKDIR /app
+
+# Application binaries remain root-owned and non-writable by the runtime user.
+COPY --from=builder --chmod=0555 /out/cassy-api /app/cassy-api
+COPY --from=builder --chmod=0555 /out/cassy-migrate /app/cassy-migrate
+
+# Database migration files.
+COPY --from=builder /build/db/migrations /app/db/migrations
+
+USER 10001:10001
+
+EXPOSE 8080
+
+STOPSIGNAL SIGTERM
+
+HEALTHCHECK \
+  --interval=20s \
+  --timeout=5s \
+  --start-period=15s \
+  --retries=3 \
+  CMD ["curl", "--fail", "--silent", "--show-error", "--max-time", "3", "http://127.0.0.1:8080/health/ready"]
+
+ENTRYPOINT ["/app/cassy-api"]

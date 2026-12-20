@@ -389,6 +389,12 @@ func (s *OperationalService) RefundPayment(
 	var result *RefundPaymentResult
 	var gatewayReq *gatewayRefundRequest
 	err := s.pins.withPINTx(ctx, storeID, func(tx *sqlx.Tx) error {
+		if in.IdempotencyKey != "" {
+			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(
+				hashtextextended('refund:' || $1::text || ':' || $2, 0))`, storeID, in.IdempotencyKey); err != nil {
+				return fmt.Errorf("lock refund idempotency key: %w", err)
+			}
+		}
 		order, _, err := s.orderRepo.GetOrderByIDForUpdate(ctx, tx, storeID, orderID)
 		if err != nil {
 			return err
@@ -405,15 +411,13 @@ func (s *OperationalService) RefundPayment(
 			return ErrInvoicedPaymentNotRefundable
 		}
 		if in.IdempotencyKey != "" {
-			var prior int64
-			err := tx.GetContext(ctx, &prior, `SELECT amount FROM payment_refunds WHERE store_id = $1 AND idempotency_key = $2 AND payment_id = $3`,
-				storeID, in.IdempotencyKey, payment.ID)
-			if err == nil {
-				result = &RefundPaymentResult{Payment: payment, Order: order, RefundAmount: prior, Replay: true, Message: "Refund ini sudah diproses sebelumnya."}
-				return nil
-			}
-			if !errors.Is(err, sql.ErrNoRows) {
+			amount, found, err := lookupRefundReplay(ctx, tx, storeID, payment.ID, in, reason)
+			if err != nil {
 				return err
+			}
+			if found {
+				result = &RefundPaymentResult{Payment: payment, Order: order, RefundAmount: amount, Replay: true, Message: "Refund ini sudah diproses sebelumnya."}
+				return nil
 			}
 		}
 		if payment.Status == domain.PaymentStatusRefunded {

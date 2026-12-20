@@ -466,6 +466,8 @@ func writeOperationalError(c *gin.Context, err error) {
 		authError(c, http.StatusConflict, "GATEWAY_REFUND_DENIED", "Bank menolak refund ini. Gunakan refund tunai, kas outlet, atau transfer.")
 	case errors.Is(err, service.ErrOrderNotDiscountable):
 		authError(c, http.StatusConflict, "ORDER_NOT_DISCOUNTABLE", "Diskon hanya untuk pesanan pay-first yang belum dibayar dan belum punya diskon.")
+	case errors.Is(err, service.ErrIdempotencyConflict):
+		authError(c, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "Kunci idempotensi sudah dipakai untuk pengembalian dana yang berbeda.")
 	case errors.Is(err, service.ErrRefundExceedsPayment):
 		authError(c, http.StatusConflict, "REFUND_EXCEEDS_PAYMENT", "Nilai item yang direfund melebihi sisa pembayaran ini. Refund dari pembayaran lain.")
 	case errors.Is(err, service.ErrRefundLinesNotAllowed):

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -134,11 +135,40 @@ func writeCatalog(c *gin.Context, shared *service.CatalogView, cacheControl stri
 	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
 	c.Header("ETag", etag)
 	c.Header("Cache-Control", cacheControl)
-	if c.GetHeader("If-None-Match") == etag {
+	if matchesCatalogETag(c.Request.Header.Values("If-None-Match"), etag) {
 		c.Status(http.StatusNotModified)
 		return
 	}
 	c.JSON(http.StatusOK, shared)
+}
+
+// matchesCatalogETag uses weak comparison for a conditional catalog GET.
+func matchesCatalogETag(values []string, etag string) bool {
+	for _, value := range values {
+		if strings.TrimSpace(value) == "*" {
+			return true
+		}
+		for value != "" {
+			value = strings.TrimLeft(value, " \t,")
+			value = strings.TrimPrefix(value, "W/")
+			if !strings.HasPrefix(value, `"`) {
+				break
+			}
+			end := strings.IndexByte(value[1:], '"')
+			if end < 0 {
+				break
+			}
+			candidate := value[:end+2]
+			value = strings.TrimLeft(value[end+2:], " \t")
+			if value != "" && value[0] != ',' {
+				break
+			}
+			if candidate == etag {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // StaffCatalog handles GET /api/v1/pos/catalog.

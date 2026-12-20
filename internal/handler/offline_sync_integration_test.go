@@ -3,8 +3,6 @@ package handler_test
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -26,176 +24,600 @@ import (
 	"github.com/s9mcqytn4y-sys/cassy-backend/internal/service"
 )
 
-// TestOfflineSyncIntegration covers v0.10 PR 10.2 (ADR-005 OF1/OF3/OF6/OF8/OF9, W16): re-pricing from
-// the served snapshot, official numbering, payment into the open shift, idempotent re-sync, rejections
-// stored for the owner, owner accept/reject, offline PIN failures and cross-tenant refusal.
+// TestOfflineSyncIntegration verifies ADR-005 offline synchronization:
+// historical pricing, payment integrity, idempotency, owner review,
+// inventory compensation, local printing, closed-shift amendments,
+// promotion snapshots, PIN failure audit, and device authorization.
+//
+// Run against a disposable, fully migrated integration database.
 func TestOfflineSyncIntegration(t *testing.T) {
 	dsn := strings.TrimSpace(os.Getenv("TEST_APP_DATABASE_URL"))
-	if dsn == "" {
-		t.Skip("TEST_APP_DATABASE_URL not set; skipping offline sync integration test")
+	migratorDSN := strings.TrimSpace(
+		os.Getenv("TEST_MIGRATOR_DATABASE_URL"),
+	)
+
+	if dsn == "" || migratorDSN == "" {
+		t.Skip("integration database URLs not configured")
 	}
-	db, err := database.NewPostgresDB(&config.Config{DatabaseURL: dsn})
+
+	ctx, cancel := context.WithTimeout(
+		t.Context(),
+		120*time.Second,
+	)
+	defer cancel()
+
+	db, err := database.NewPostgresDB(&config.Config{
+		DatabaseURL: dsn,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
-	ctx := context.Background()
-	storeID := uuid.MustParse("11111111-1111-4111-8111-111111111111")
-	expressID := uuid.MustParse("22222222-2222-4222-8222-222222222222")
-	americano := uuid.MustParse("d0000003-0000-4000-8000-000000000003")
+	t.Cleanup(func() {
+		_ = db.Close()
+	})
+
+	migratorDB, err := database.NewPostgresDB(&config.Config{
+		DatabaseURL: migratorDSN,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = migratorDB.Close()
+	})
+
+	// Isolated tenant and staff fixtures.
+
+	suffix := uuid.NewString()[:8]
+	slug := "offline-" + suffix
+	foreignSlug := "offline-foreign-" + suffix
+
+	const pin = "482913"
+
+	ownerEmail := "owner." + suffix + "@example.test"
+	cashierEmail := "cashier." + suffix + "@example.test"
+	foreignEmail := "foreign." + suffix + "@example.test"
+
+	storeID, ownerID, err := service.BootstrapStore(
+		ctx,
+		migratorDB,
+		service.BootstrapStoreInput{
+			Slug:       slug,
+			StoreName:  "Offline Integration Cafe",
+			OwnerName:  "Test Owner",
+			OwnerEmail: ownerEmail,
+			PIN:        pin,
+		},
+	)
+	if err != nil {
+		t.Fatalf("bootstrap store: %v", err)
+	}
+
+	if _, err := migratorDB.ExecContext(ctx, `UPDATE stores SET enabled_payment_methods = '["cash", "static_qris"]'::jsonb
+		WHERE id = $1`, storeID); err != nil {
+		t.Fatalf("enable cash and static QRIS for the fixture: %v", err)
+	}
+
+	foreignID, _, err := service.BootstrapStore(
+		ctx,
+		migratorDB,
+		service.BootstrapStoreInput{
+			Slug:       foreignSlug,
+			StoreName:  "Foreign Integration Cafe",
+			OwnerName:  "Foreign Owner",
+			OwnerEmail: foreignEmail,
+			PIN:        pin,
+		},
+	)
+	if err != nil {
+		t.Fatalf("bootstrap foreign store: %v", err)
+	}
+
+	inStore := func(fn func(tx *sqlx.Tx) error) {
+		t.Helper()
+
+		if err := database.WithTenantTx(ctx, db, storeID, fn); err != nil {
+			t.Fatalf("tenant transaction: %v", err)
+		}
+	}
+
+	inStore(func(tx *sqlx.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO users (
+				store_id,
+				email,
+				full_name,
+				role,
+				pin_hash,
+				is_active,
+				pin_set_at
+			)
+			SELECT
+				store_id,
+				$3,
+				'Test Cashier',
+				'cashier',
+				pin_hash,
+				true,
+				NOW()
+			FROM users
+			WHERE store_id = $1 AND id = $2`,
+			storeID,
+			ownerID,
+			cashierEmail,
+		)
+
+		return err
+	})
 
 	gin.SetMode(gin.TestMode)
-	authSvc := service.NewAuthService(db, postgres.NewAuthRepository(), "integration-test-jwt-secret-at-least-32-chars", service.AuthPolicy{
-		AccessTokenTTL: 15 * time.Minute, RefreshTokenTTL: 12 * time.Hour, SessionIdleTimeout: 2 * time.Hour,
-		MaxSessions: 3, PINMaxFailures: 5, PINLockout: 15 * time.Minute, MaxConcurrentHashes: 8,
-	})
+
+	authSvc := service.NewAuthService(
+		db,
+		postgres.NewAuthRepository(),
+		uuid.NewString()+uuid.NewString(),
+		service.AuthPolicy{
+			AccessTokenTTL:      15 * time.Minute,
+			RefreshTokenTTL:     12 * time.Hour,
+			SessionIdleTimeout:  2 * time.Hour,
+			MaxSessions:         3,
+			PINMaxFailures:      5,
+			PINLockout:          15 * time.Minute,
+			MaxConcurrentHashes: 8,
+		},
+	)
+
 	ah := handler.NewAuthHandler(authSvc)
-	orderRepo, paymentRepo := postgres.NewOrderRepository(), postgres.NewPaymentRepository()
+
+	orderRepo := postgres.NewOrderRepository()
+	paymentRepo := postgres.NewPaymentRepository()
+
 	orders := service.NewOrderService(db, orderRepo)
-	payments := service.NewPaymentService(db, paymentRepo, orderRepo, nil)
-	dh := handler.NewDeviceHandler(service.NewDeviceService(db, service.NewCatalogService(db)))
-	oh := handler.NewOfflineHandler(service.NewOfflineSyncService(db, orders, payments))
+	payments := service.NewPaymentService(
+		db, paymentRepo, orderRepo, nil,
+	)
+
+	dh := handler.NewDeviceHandler(
+		service.NewDeviceService(
+			db,
+			service.NewCatalogService(db),
+		),
+	)
+
+	oh := handler.NewOfflineHandler(
+		service.NewOfflineSyncService(db, orders, payments),
+	)
+
 	sh := handler.NewShiftHandler(service.NewShiftService(db))
+	ch := handler.NewCatalogHandler(service.NewCatalogService(db))
+	ph := handler.NewPrintHandler(service.NewPrintService(db))
+
+	pos := handler.NewPOSHandler(
+		orders,
+		payments,
+		service.NewSettingsService(db),
+	)
 
 	r := gin.New()
+
 	r.POST("/login", ah.Login)
+
 	r.POST("/pos/drawers", ah.RequirePermission(rbac.CashDrawerManage), sh.CreateDrawer)
 	r.POST("/pos/shifts", ah.RequireStaff(), sh.OpenShift)
-	r.POST("/pos/shifts/:id/force-close", ah.RequireStaff(), sh.ForceCloseShift)
+	r.POST("/pos/shifts/:id/force-close", ah.RequirePermission(rbac.ShiftForceClose), sh.ForceCloseShift)
 	r.POST("/pos/shifts/:id/close", ah.RequirePermission(rbac.ShiftClose), sh.CloseShift)
 	r.GET("/pos/shifts/:id/z-report", ah.RequireStaff(), sh.GetZReport)
+
 	r.POST("/store/devices", ah.RequirePermission(rbac.DeviceManage), dh.RegisterDevice)
 	r.POST("/store/devices/:id/revoke", ah.RequirePermission(rbac.DeviceManage), dh.RevokeDevice)
 	r.GET("/device/catalog", dh.Catalog)
 	r.POST("/device/offline-orders/sync", oh.Sync)
+
 	r.GET("/store/offline-submissions", ah.RequirePermission(rbac.DeviceManage), oh.ListSubmissions)
 	r.POST("/store/offline-submissions/:id/resolve", ah.RequirePermission(rbac.DeviceManage), oh.ResolveSubmission)
-	ch := handler.NewCatalogHandler(service.NewCatalogService(db))
+
 	r.POST("/catalog/products", ah.RequirePermission(rbac.CatalogManage), ch.CreateProduct)
-	r.DELETE("/catalog/products/:id", ah.RequirePermission(rbac.CatalogManage), ch.ArchiveProduct)
 	r.POST("/catalog/promotions", ah.RequirePermission(rbac.CatalogManage), ch.CreatePromotion)
 	r.PATCH("/catalog/promotions/:id", ah.RequirePermission(rbac.CatalogManage), ch.UpdatePromotion)
-	pos := handler.NewPOSHandler(orders, payments, service.NewSettingsService(db))
+
 	r.POST("/pos/orders", ah.RequireStaff(), pos.CreateOrder)
-	ph := handler.NewPrintHandler(service.NewPrintService(db))
+
 	r.POST("/store/printers", ah.RequirePermission(rbac.StoreSettingsManage), ph.CreatePrinter)
 	r.PATCH("/store/printers/:id", ah.RequirePermission(rbac.StoreSettingsManage), ph.UpdatePrinter)
 
-	call := func(method, path, authz string, body any) *httptest.ResponseRecorder {
+	// HTTP and database helpers.
+
+	request := func(
+		requestCtx context.Context,
+		method, path, authz string,
+		body any,
+	) *httptest.ResponseRecorder {
+		t.Helper()
+
 		var buf bytes.Buffer
+
 		if body != nil {
-			_ = json.NewEncoder(&buf).Encode(body)
+			if err := json.NewEncoder(&buf).Encode(body); err != nil {
+				t.Fatalf("encode request: %v", err)
+			}
 		}
-		req := httptest.NewRequest(method, path, &buf)
+
+		req := httptest.NewRequestWithContext(
+			requestCtx,
+			method,
+			path,
+			&buf,
+		)
+
 		req.Header.Set("Content-Type", "application/json")
+
 		if authz != "" {
 			req.Header.Set("Authorization", authz)
 		}
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, req)
-		return w
+
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		return rec
 	}
-	login := func(email, credential string) (string, uuid.UUID) {
+
+	call := func(
+		method, path, authz string,
+		body any,
+	) *httptest.ResponseRecorder {
 		t.Helper()
-		body := map[string]string{"store_slug": "central-cafe", "email": email, "pin": "482913"}
+
+		return request(ctx, method, path, authz, body)
+	}
+
+	requireStatus := func(res *httptest.ResponseRecorder, want int) {
+		t.Helper()
+
+		if res.Code != want {
+			t.Fatalf("HTTP status=%d, want=%d", res.Code, want)
+		}
+	}
+
+	decode := func(res *httptest.ResponseRecorder, dst any) {
+		t.Helper()
+
+		if err := json.Unmarshal(res.Body.Bytes(), dst); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+	}
+
+	get := func(dst any, query string, args ...any) {
+		t.Helper()
+
+		inStore(func(tx *sqlx.Tx) error {
+			return tx.GetContext(ctx, dst, query, args...)
+		})
+	}
+
+	count := func(query string, args ...any) int {
+		t.Helper()
+
+		var n int
+		get(&n, query, args...)
+
+		return n
+	}
+
+	login := func(
+		storeSlug, email, credential string,
+	) (string, uuid.UUID) {
+		t.Helper()
+
+		body := map[string]string{
+			"store_slug": storeSlug,
+			"email":      email,
+			"pin":        pin,
+		}
+
 		if credential != "" {
 			body["device_credential"] = credential
 		}
-		res := call("POST", "/login", "", body)
-		if res.Code != http.StatusOK {
-			t.Fatalf("login %s failed: %d: %s", email, res.Code, res.Body.String())
-		}
-		var s struct {
+
+		res := call(http.MethodPost, "/login", "", body)
+		requireStatus(res, http.StatusOK)
+
+		var session struct {
 			AccessToken string `json:"access_token"`
 			Staff       struct {
 				ID uuid.UUID `json:"id"`
 			} `json:"staff"`
 		}
-		_ = json.Unmarshal(res.Body.Bytes(), &s)
-		return "Bearer " + s.AccessToken, s.Staff.ID
-	}
-	inStore := func(fn func(tx *sqlx.Tx) error) {
-		t.Helper()
-		if err := database.WithTenantTx(ctx, db, storeID, fn); err != nil {
-			t.Fatalf("tenant tx failed: %v", err)
+
+		decode(res, &session)
+
+		if session.AccessToken == "" || session.Staff.ID == uuid.Nil {
+			t.Fatal("incomplete staff session")
 		}
+
+		return "Bearer " + session.AccessToken, session.Staff.ID
 	}
 
-	owner, ownerID := login("abdulaziz543333@gmail.com", "")
-	prefix := "O" + strings.ToUpper(strings.ReplaceAll(uuid.NewString(), "-", "")[:3])
+	owner, authenticatedOwnerID := login(slug, ownerEmail, "")
+
+	if authenticatedOwnerID != ownerID {
+		t.Fatal("authenticated owner differs from tenant fixture")
+	}
+
+	foreignOwner, _ := login(foreignSlug, foreignEmail, "")
+
+	// Device registration.
+
+	prefix := "O" + strings.ToUpper(suffix[:3])
+
+	res := call(
+		http.MethodPost,
+		"/store/devices",
+		owner,
+		map[string]any{
+			"name":   "Offline Integration Device",
+			"prefix": prefix,
+		},
+	)
+	requireStatus(res, http.StatusCreated)
+
 	var device service.Device
-	if res := call("POST", "/store/devices", owner, map[string]any{"name": "Offline test", "prefix": prefix}); res.Code != http.StatusCreated {
-		t.Fatalf("register device failed: %d: %s", res.Code, res.Body.String())
-	} else {
-		_ = json.Unmarshal(res.Body.Bytes(), &device)
-	}
-	t.Cleanup(func() { call("POST", "/store/devices/"+device.ID.String()+"/revoke", owner, nil) })
-	deviceAuth := "Device " + device.Credential
-	cashier, cashierID := login("cashier.central@mycaffe.local", device.Credential) // issues the offline verifier
+	decode(res, &device)
 
-	var drawer domain.CashDrawer
-	_ = json.Unmarshal(call("POST", "/pos/drawers", owner, map[string]any{"name": "Laci Offline " + prefix}).Body.Bytes(), &drawer)
-	var opened struct {
-		Shift domain.Shift `json:"shift"`
+	if device.ID == uuid.Nil || device.Credential == "" {
+		t.Fatal("device registration returned incomplete credentials")
 	}
-	if res := call("POST", "/pos/shifts", cashier, map[string]any{"drawer_id": drawer.ID, "opening_float": 0}); res.Code != http.StatusCreated {
-		t.Fatalf("open shift failed: %d: %s", res.Code, res.Body.String())
-	} else {
-		_ = json.Unmarshal(res.Body.Bytes(), &opened)
-	}
+
+	deviceAuth := "Device " + device.Credential
+
 	t.Cleanup(func() {
-		call("POST", fmt.Sprintf("/pos/shifts/%s/force-close", opened.Shift.ID), owner, map[string]any{"reason": "Akhir test offline"})
+		cleanupCtx, cleanupCancel := context.WithTimeout(
+			context.Background(),
+			10*time.Second,
+		)
+		defer cleanupCancel()
+
+		rec := request(
+			cleanupCtx,
+			http.MethodPost,
+			"/store/devices/"+device.ID.String()+"/revoke",
+			owner,
+			nil,
+		)
+
+		if rec.Code < 200 || rec.Code >= 300 {
+			t.Errorf("revoke test device: HTTP %d", rec.Code)
+		}
 	})
 
-	var served struct {
-		Version string `json:"catalog_version"`
-		Prefix  string `json:"device_prefix"`
-	}
-	_ = json.Unmarshal(call("GET", "/device/catalog", deviceAuth, nil).Body.Bytes(), &served)
-	if served.Prefix != prefix {
-		t.Fatalf("device catalog prefix = %q, want %q (the device numbers offline orders with it)", served.Prefix, prefix)
+	cashier, cashierID := login(
+		slug,
+		cashierEmail,
+		device.Credential,
+	)
+
+	openShift := func(token, name string) domain.Shift {
+		t.Helper()
+
+		res := call(
+			http.MethodPost,
+			"/pos/drawers",
+			owner,
+			map[string]any{"name": name},
+		)
+		requireStatus(res, http.StatusCreated)
+
+		var drawer domain.CashDrawer
+		decode(res, &drawer)
+
+		if drawer.ID == uuid.Nil {
+			t.Fatal("empty drawer ID")
+		}
+
+		res = call(
+			http.MethodPost,
+			"/pos/shifts",
+			token,
+			map[string]any{
+				"drawer_id":     drawer.ID,
+				"opening_float": 0,
+			},
+		)
+		requireStatus(res, http.StatusCreated)
+
+		var opened struct {
+			Shift domain.Shift `json:"shift"`
+		}
+		decode(res, &opened)
+
+		if opened.Shift.ID == uuid.Nil {
+			t.Fatal("empty shift ID")
+		}
+
+		return opened.Shift
 	}
 
-	// A snapshot as if the device had been served Americano at Rp12.345 (prices the server must use).
-	var snapshot map[string]any
+	shift := openShift(cashier, "Laci Offline "+suffix)
+
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(
+			context.Background(),
+			10*time.Second,
+		)
+		defer cleanupCancel()
+
+		rec := request(
+			cleanupCtx,
+			http.MethodPost,
+			fmt.Sprintf("/pos/shifts/%s/force-close", shift.ID),
+			owner,
+			map[string]any{
+				"reason": "Offline integration cleanup",
+			},
+		)
+
+		if rec.Code < 200 || rec.Code >= 300 {
+			t.Errorf("close test shift: HTTP %d", rec.Code)
+		}
+	})
+
+	// Catalog fixtures.
+
+	newProduct := func(
+		name, station string,
+		price int64,
+		tracked bool,
+		stock int,
+	) uuid.UUID {
+		t.Helper()
+
+		body := map[string]any{
+			"name":         name + " " + suffix,
+			"product_type": "ready_to_serve",
+			"prep_station": station,
+			"track_stock":  tracked,
+			"variants": []map[string]any{
+				{
+					"name":       "Reguler",
+					"price":      price,
+					"is_default": true,
+				},
+			},
+		}
+
+		if tracked {
+			body["stock_quantity"] = stock
+		}
+
+		res := call(
+			http.MethodPost,
+			"/catalog/products",
+			owner,
+			body,
+		)
+		requireStatus(res, http.StatusCreated)
+
+		var product struct {
+			ID uuid.UUID `json:"id"`
+		}
+		decode(res, &product)
+
+		if product.ID == uuid.Nil {
+			t.Fatal("empty product ID")
+		}
+
+		return product.ID
+	}
+
+	catalogVersion := func() string {
+		t.Helper()
+
+		res := call(
+			http.MethodGet,
+			"/device/catalog",
+			deviceAuth,
+			nil,
+		)
+		requireStatus(res, http.StatusOK)
+
+		var catalog struct {
+			Version string `json:"catalog_version"`
+			Prefix  string `json:"device_prefix"`
+		}
+		decode(res, &catalog)
+
+		if catalog.Version == "" || catalog.Prefix != prefix {
+			t.Fatal("invalid device catalog response")
+		}
+
+		return catalog.Version
+	}
+
+	americano := newProduct(
+		"Americano",
+		"none",
+		12345,
+		false,
+		0,
+	)
+
+	croissant := newProduct(
+		"Croissant",
+		"kitchen",
+		20000,
+		false,
+		0,
+	)
+
+	// Obtain a genuine server-issued historical pricing snapshot.
+
+	oldVersion := catalogVersion()
+
 	inStore(func(tx *sqlx.Tx) error {
-		var raw []byte
-		if err := tx.GetContext(ctx, &raw, `SELECT snapshot FROM catalog_versions WHERE store_id = $1 AND version = $2`, storeID, served.Version); err != nil {
+		_, err := tx.ExecContext(ctx, `
+			UPDATE product_variants
+			SET price = 15000
+			WHERE store_id = $1 AND product_id = $2`,
+			storeID, americano,
+		)
+		if err != nil {
 			return err
 		}
-		return json.Unmarshal(raw, &snapshot)
-	})
-	for _, p := range snapshot["products"].([]any) {
-		if prod := p.(map[string]any); prod["id"] == americano.String() {
-			for _, v := range prod["variants"].([]any) {
-				v.(map[string]any)["price"] = 12345
-			}
-		}
-	}
-	oldRaw, _ := json.Marshal(snapshot)
-	sum := sha256.Sum256(oldRaw)
-	oldVersion := hex.EncodeToString(sum[:])
-	inStore(func(tx *sqlx.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO catalog_versions (store_id, version, snapshot, first_served_at) VALUES ($1, $2, $3, $4)
-			ON CONFLICT DO NOTHING`, storeID, oldVersion, oldRaw, time.Now().Add(-30*time.Hour))
-		return err
+
+		return nil
 	})
 
-	seq := 0
-	order := func(mut func(o map[string]any)) map[string]any {
-		seq++
-		o := map[string]any{
-			"client_order_id": uuid.NewString(), "offline_queue_number": fmt.Sprintf("%s-%03d", prefix, seq),
-			"offline_created_at": time.Now(), "cashier_id": cashierID, "shift_id": opened.Shift.ID, // created after the shift opened (OF4)
-			"catalog_version": served.Version, "order_type": "takeaway", "customer_name": "Rina",
-			"items":   []map[string]any{{"product_id": americano, "quantity": 2}},
-			"payment": map[string]any{"method": "cash", "cash_tendered_amount": 1_000_000},
-		}
-		if mut != nil {
-			mut(o)
-		}
-		return o
+	// The runtime role can only insert and read catalog snapshots.
+	aged, err := migratorDB.ExecContext(ctx, `
+		UPDATE catalog_versions
+		SET first_served_at = NOW() - INTERVAL '30 hours'
+		WHERE store_id = $1 AND version = $2`,
+		storeID, oldVersion,
+	)
+	if err != nil {
+		t.Fatalf("age offline pricing fixture: %v", err)
 	}
+	if count, err := aged.RowsAffected(); err != nil || count != 1 {
+		t.Fatalf("aged %d pricing snapshots, want 1: %v", count, err)
+	}
+
+	currentVersion := catalogVersion()
+
+	if currentVersion == oldVersion {
+		t.Fatal("catalog version did not change after repricing")
+	}
+
+	seq := 0
+
+	newOrder := func(
+		mutate func(map[string]any),
+	) map[string]any {
+		seq++
+
+		body := map[string]any{
+			"client_order_id":      uuid.NewString(),
+			"offline_queue_number": fmt.Sprintf("%s-%03d", prefix, seq),
+			"offline_created_at":   time.Now(),
+			"cashier_id":           cashierID,
+			"shift_id":             shift.ID,
+			"catalog_version":      currentVersion,
+			"order_type":           "takeaway",
+			"customer_name":        "Offline Test Customer",
+			"items": []map[string]any{
+				{"product_id": americano, "quantity": 2},
+			},
+			"payment": map[string]any{
+				"method":               "cash",
+				"cash_tendered_amount": 1_000_000,
+			},
+		}
+
+		if mutate != nil {
+			mutate(body)
+		}
+
+		return body
+	}
+
 	type result struct {
 		ClientOrderID uuid.UUID  `json:"client_order_id"`
 		Status        string     `json:"status"`
@@ -203,351 +625,871 @@ func TestOfflineSyncIntegration(t *testing.T) {
 		OrderID       *uuid.UUID `json:"order_id"`
 		OrderNumber   string     `json:"order_number"`
 	}
-	sync := func(body map[string]any) []result {
+
+	syncOrders := func(body map[string]any) []result {
 		t.Helper()
-		res := call("POST", "/device/offline-orders/sync", deviceAuth, body)
-		if res.Code != http.StatusOK {
-			t.Fatalf("sync failed: %d: %s", res.Code, res.Body.String())
-		}
+
+		res := call(
+			http.MethodPost,
+			"/device/offline-orders/sync",
+			deviceAuth,
+			body,
+		)
+		requireStatus(res, http.StatusOK)
+
 		var out struct {
 			Results []result `json:"results"`
 		}
-		_ = json.Unmarshal(res.Body.Bytes(), &out)
+		decode(res, &out)
+
 		return out.Results
 	}
 
-	snapOrder := order(func(o map[string]any) { o["catalog_version"] = oldVersion })
-	qrisOrder := order(func(o map[string]any) {
-		o["payment"] = map[string]any{"method": "static_qris", "reference": "QR-REF-" + prefix}
-		o["offline_created_at"] = time.Now().Add(-time.Minute) // device clock a minute behind the shift: tolerated
-	})
-	var accepted []result
-	t.Run("AcceptedOrdersArePricedFromTheirSnapshot", func(t *testing.T) {
-		batch := map[string]any{"orders": []any{snapOrder, qrisOrder}}
-		accepted = sync(batch)
-		if len(accepted) != 2 || accepted[0].Status != "accepted" || accepted[1].Status != "accepted" || accepted[0].OrderNumber == "" {
-			t.Fatalf("both orders must be accepted with an official number: %+v", accepted)
-		}
-		var row struct {
-			Origin   string `db:"origin"`
-			Subtotal int64  `db:"subtotal_amount"`
-			Delta    int64  `db:"price_delta"`
-			Stale    bool   `db:"stale_catalog"`
-			Number   string `db:"offline_queue_number"`
-			Paid     string `db:"payment_status"`
-			ShiftID  string `db:"shift_id"`
-		}
-		var unreconciled bool
-		inStore(func(tx *sqlx.Tx) error {
-			if err := tx.GetContext(ctx, &row, `SELECT origin, subtotal_amount, price_delta, stale_catalog, offline_queue_number, payment_status, shift_id
-				FROM orders WHERE store_id = $1 AND id = $2`, storeID, *accepted[0].OrderID); err != nil {
-				return err
-			}
-			return tx.GetContext(ctx, &unreconciled, `SELECT offline_unreconciled FROM payments WHERE store_id = $1 AND order_id = $2`, storeID, *accepted[1].OrderID)
-		})
-		if row.Origin != "offline" || row.Subtotal != 2*12345 || !row.Stale || row.Number != snapOrder["offline_queue_number"] || row.Paid != "paid" || row.ShiftID != opened.Shift.ID.String() {
-			t.Fatalf("the order must be offline, priced from its snapshot, stale, paid into the shift: %+v", row)
-		}
-		if row.Delta == 0 {
-			t.Fatal("the difference to today's price must be recorded")
-		}
-		if !unreconciled {
-			t.Fatal("static QRIS taken offline stays unreconciled (OF8)")
+	acceptedID := func(
+		got result,
+		submitted map[string]any,
+	) uuid.UUID {
+		t.Helper()
+
+		if got.ClientOrderID.String() != submitted["client_order_id"] {
+			t.Fatal("sync result refers to an incorrect client order")
 		}
 
-		again := sync(batch)
-		if again[0].OrderID == nil || *again[0].OrderID != *accepted[0].OrderID || again[0].Status != "accepted" {
-			t.Fatalf("a re-sync must return the first result: %+v", again)
+		if got.Status != "accepted" ||
+			got.OrderID == nil ||
+			*got.OrderID == uuid.Nil ||
+			got.OrderNumber == "" {
+			t.Fatalf("expected accepted offline order with identity: status=%q reason=%q", got.Status, got.Reason)
 		}
-		var orderCount, payCount, cashCount int
-		inStore(func(tx *sqlx.Tx) error {
-			if err := tx.GetContext(ctx, &orderCount, `SELECT COUNT(*) FROM orders WHERE store_id = $1 AND client_order_id = $2`, storeID, snapOrder["client_order_id"]); err != nil {
-				return err
-			}
-			if err := tx.GetContext(ctx, &payCount, `SELECT COUNT(*) FROM payments WHERE store_id = $1 AND order_id = $2`, storeID, *accepted[0].OrderID); err != nil {
-				return err
-			}
-			return tx.GetContext(ctx, &cashCount, `SELECT COUNT(*) FROM cash_movements WHERE store_id = $1 AND order_id = $2`, storeID, *accepted[0].OrderID)
-		})
-		if orderCount != 1 || payCount != 1 || cashCount != 1 {
-			t.Fatalf("exactly one order, payment and cash movement per client_order_id, got %d/%d/%d", orderCount, payCount, cashCount)
+
+		return *got.OrderID
+	}
+
+	// 1. Historical pricing and cash/static QRIS synchronization.
+
+	snapOrder := newOrder(func(o map[string]any) {
+		o["catalog_version"] = oldVersion
+	})
+
+	qrisOrder := newOrder(func(o map[string]any) {
+		o["payment"] = map[string]any{
+			"method":    "static_qris",
+			"reference": "QR-REF-" + suffix,
+		}
+
+		o["offline_created_at"] = time.Now().Add(-time.Minute)
+	})
+
+	batch := map[string]any{
+		"orders": []any{snapOrder, qrisOrder},
+	}
+
+	accepted := syncOrders(batch)
+
+	if len(accepted) != 2 {
+		t.Fatalf("sync results=%d, want=2", len(accepted))
+	}
+
+	cashOrderID := acceptedID(accepted[0], snapOrder)
+	qrisOrderID := acceptedID(accepted[1], qrisOrder)
+
+	if cashOrderID == qrisOrderID ||
+		accepted[0].OrderNumber == accepted[1].OrderNumber {
+		t.Fatal("distinct offline orders must have unique official identities")
+	}
+
+	var historical struct {
+		Origin   string `db:"origin"`
+		Subtotal int64  `db:"subtotal_amount"`
+		Delta    int64  `db:"price_delta"`
+		Stale    bool   `db:"stale_catalog"`
+		Number   string `db:"offline_queue_number"`
+		Paid     string `db:"payment_status"`
+		ShiftID  string `db:"shift_id"`
+	}
+
+	get(&historical, `
+		SELECT
+			origin,
+			subtotal_amount,
+			price_delta,
+			stale_catalog,
+			offline_queue_number,
+			payment_status,
+			shift_id
+		FROM orders
+		WHERE store_id = $1 AND id = $2`,
+		storeID, cashOrderID,
+	)
+
+	if historical.Origin != "offline" ||
+		historical.Subtotal != 24690 ||
+		historical.Delta == 0 ||
+		!historical.Stale ||
+		historical.Number != snapOrder["offline_queue_number"] ||
+		historical.Paid != "paid" ||
+		historical.ShiftID != shift.ID.String() {
+		t.Fatalf("unexpected historical pricing result: %+v", historical)
+	}
+
+	var unreconciled bool
+
+	get(&unreconciled, `
+		SELECT offline_unreconciled
+		FROM payments
+		WHERE store_id = $1 AND order_id = $2`,
+		storeID, qrisOrderID,
+	)
+
+	if !unreconciled {
+		t.Fatal("offline static QRIS must remain unreconciled")
+	}
+
+	// 2. Replay the entire batch without duplicate financial writes.
+
+	for i := 0; i < 2; i++ {
+		replayed := syncOrders(batch)
+
+		if len(replayed) != 2 {
+			t.Fatal("replayed batch returned an incorrect result count")
+		}
+
+		if acceptedID(replayed[0], snapOrder) != cashOrderID ||
+			acceptedID(replayed[1], qrisOrder) != qrisOrderID ||
+			replayed[0].OrderNumber != accepted[0].OrderNumber ||
+			replayed[1].OrderNumber != accepted[1].OrderNumber {
+			t.Fatal("replay generated different official order identities")
+		}
+	}
+
+	for _, tc := range []struct {
+		submission map[string]any
+		orderID    uuid.UUID
+		cashRows   int
+	}{
+		{snapOrder, cashOrderID, 1},
+		{qrisOrder, qrisOrderID, 0},
+	} {
+		orderCount := count(`
+			SELECT COUNT(*)
+			FROM orders
+			WHERE store_id = $1 AND client_order_id = $2`,
+			storeID, tc.submission["client_order_id"],
+		)
+
+		paymentCount := count(`
+			SELECT COUNT(*)
+			FROM payments
+			WHERE store_id = $1 AND order_id = $2`,
+			storeID, tc.orderID,
+		)
+
+		cashCount := count(`
+			SELECT COUNT(*)
+			FROM cash_movements
+			WHERE store_id = $1 AND order_id = $2`,
+			storeID, tc.orderID,
+		)
+
+		if orderCount != 1 ||
+			paymentCount != 1 ||
+			cashCount != tc.cashRows {
+			t.Fatalf(
+				"unexpected financial cardinality: orders=%d payments=%d cash=%d",
+				orderCount, paymentCount, cashCount,
+			)
+		}
+	}
+
+	// 3. Rejected submissions remain available for owner review.
+
+	discount := newOrder(func(o map[string]any) {
+		o["discount_bps"] = 9000
+	})
+
+	unknown := newOrder(func(o map[string]any) {
+		o["catalog_version"] = strings.Repeat("0", 64)
+	})
+
+	badPrefix := newOrder(func(o map[string]any) {
+		o["offline_queue_number"] = "ZZ-001"
+	})
+
+	noReference := newOrder(func(o map[string]any) {
+		o["payment"] = map[string]any{
+			"method": "static_qris",
 		}
 	})
+
+	noVerifier := newOrder(func(o map[string]any) {
+		o["cashier_id"] = ownerID
+	})
+
+	rejectedOrders := []any{
+		discount,
+		unknown,
+		badPrefix,
+		noReference,
+		noVerifier,
+	}
+
+	rejected := syncOrders(map[string]any{
+		"orders": rejectedOrders,
+	})
+
+	if len(rejected) != len(rejectedOrders) {
+		t.Fatal("incorrect rejected result count")
+	}
+
+	for i, got := range rejected {
+		submission := rejectedOrders[i].(map[string]any)
+
+		if got.ClientOrderID.String() != submission["client_order_id"] ||
+			got.Status != "rejected" ||
+			got.Reason == "" ||
+			got.OrderID != nil {
+			t.Fatalf("invalid rejection result at index %d", i)
+		}
+
+		if count(`
+			SELECT COUNT(*)
+			FROM orders
+			WHERE store_id = $1 AND client_order_id = $2`,
+			storeID, submission["client_order_id"],
+		) != 0 {
+			t.Fatal("rejected submission created an order")
+		}
+	}
+
+	if !strings.Contains(rejected[0].Reason, "batas diskon") ||
+		!strings.Contains(rejected[4].Reason, "verifier") {
+		t.Fatal("rejection reasons do not identify their violated rules")
+	}
+
+	if got := count(`
+		SELECT COUNT(*)
+		FROM offline_order_submissions
+		WHERE store_id = $1
+		  AND device_id = $2
+		  AND status = 'rejected'`,
+		storeID, device.ID,
+	); got != len(rejectedOrders) {
+		t.Fatalf("persisted rejections=%d, want=%d", got, len(rejectedOrders))
+	}
 
 	var policyRejected, versionRejected uuid.UUID
-	t.Run("RejectionsAreStoredWithAReason", func(t *testing.T) {
-		discount := order(func(o map[string]any) { o["discount_bps"] = 9000 })
-		unknown := order(func(o map[string]any) { o["catalog_version"] = strings.Repeat("0", 64) })
-		badPrefix := order(func(o map[string]any) { o["offline_queue_number"] = "ZZ-001" })
-		noRef := order(func(o map[string]any) { o["payment"] = map[string]any{"method": "static_qris"} })
-		noVerifier := order(func(o map[string]any) { o["cashier_id"] = ownerID })
-		results := sync(map[string]any{"orders": []any{discount, unknown, badPrefix, noRef, noVerifier}})
-		for i, res := range results {
-			if res.Status != "rejected" || res.Reason == "" || res.OrderID != nil {
-				t.Fatalf("order %d must be rejected with a reason and no order: %+v", i, res)
-			}
+
+	get(&policyRejected, `
+		SELECT id
+		FROM offline_order_submissions
+		WHERE store_id = $1 AND client_order_id = $2`,
+		storeID, noVerifier["client_order_id"],
+	)
+
+	get(&versionRejected, `
+		SELECT id
+		FROM offline_order_submissions
+		WHERE store_id = $1 AND client_order_id = $2`,
+		storeID, unknown["client_order_id"],
+	)
+
+	// 4. Owner resolution and authorization.
+
+	requireStatus(
+		call(http.MethodGet, "/store/offline-submissions", cashier, nil),
+		http.StatusForbidden,
+	)
+
+	list := call(
+		http.MethodGet,
+		"/store/offline-submissions",
+		owner,
+		nil,
+	)
+	requireStatus(list, http.StatusOK)
+
+	if !strings.Contains(list.Body.String(), policyRejected.String()) ||
+		!strings.Contains(list.Body.String(), `"device_prefix":"`+prefix+`"`) {
+		t.Fatal("owner review queue omitted the rejected device submission")
+	}
+
+	resolve := func(
+		token string,
+		id uuid.UUID,
+		decision, note string,
+	) *httptest.ResponseRecorder {
+		t.Helper()
+
+		body := map[string]any{
+			"decision": decision,
 		}
-		if !strings.Contains(results[0].Reason, "batas diskon") || !strings.Contains(results[4].Reason, "verifier") {
-			t.Fatalf("reasons must name the rule: %q / %q", results[0].Reason, results[4].Reason)
+
+		if note != "" {
+			body["note"] = note
 		}
-		var stored int
-		inStore(func(tx *sqlx.Tx) error {
-			if err := tx.GetContext(ctx, &stored, `SELECT COUNT(*) FROM offline_order_submissions WHERE store_id = $1 AND device_id = $2 AND status = 'rejected'`, storeID, device.ID); err != nil {
-				return err
-			}
-			if err := tx.GetContext(ctx, &policyRejected, `SELECT id FROM offline_order_submissions WHERE store_id = $1 AND client_order_id = $2`, storeID, noVerifier["client_order_id"]); err != nil {
-				return err
-			}
-			return tx.GetContext(ctx, &versionRejected, `SELECT id FROM offline_order_submissions WHERE store_id = $1 AND client_order_id = $2`, storeID, unknown["client_order_id"])
-		})
-		if stored != 5 {
-			t.Fatalf("every rejected order is kept for the owner, got %d", stored)
+
+		return call(
+			http.MethodPost,
+			"/store/offline-submissions/"+id.String()+"/resolve",
+			token,
+			body,
+		)
+	}
+
+	requireStatus(
+		resolve(cashier, policyRejected, "accept", "Unauthorized"),
+		http.StatusForbidden,
+	)
+
+	foreignReview := resolve(
+		foreignOwner,
+		policyRejected,
+		"accept",
+		"Foreign review",
+	)
+
+	if foreignReview.Code != http.StatusForbidden &&
+		foreignReview.Code != http.StatusNotFound {
+		t.Fatal("cross-tenant submission resolution was not rejected")
+	}
+
+	requireStatus(
+		resolve(owner, versionRejected, "accept", ""),
+		http.StatusUnprocessableEntity,
+	)
+
+	res = resolve(
+		owner,
+		policyRejected,
+		"accept",
+		"Owner verified offline transaction",
+	)
+	requireStatus(res, http.StatusOK)
+
+	if !strings.Contains(res.Body.String(), "resolved_accepted") ||
+		!strings.Contains(res.Body.String(), "order_number") {
+		t.Fatal("owner acceptance did not create an official order")
+	}
+
+	requireStatus(
+		resolve(owner, versionRejected, "reject", ""),
+		http.StatusUnprocessableEntity,
+	)
+
+	requireStatus(
+		resolve(owner, versionRejected, "reject", "Catalog snapshot unavailable"),
+		http.StatusOK,
+	)
+
+	requireStatus(
+		resolve(owner, versionRejected, "reject", "Repeated decision"),
+		http.StatusConflict,
+	)
+
+	requireStatus(
+		resolve(owner, policyRejected, "accept", "Repeated decision"),
+		http.StatusConflict,
+	)
+
+	if got := count(`
+		SELECT COUNT(*)
+		FROM audit_logs
+		WHERE store_id = $1
+		  AND action = 'OFFLINE_ORDER_RESOLVED'
+		  AND metadata::jsonb->>'submission_id' IN ($2, $3)`,
+		storeID, policyRejected.String(), versionRejected.String(),
+	); got != 2 {
+		t.Fatalf("resolution audits=%d, want=2", got)
+	}
+
+	if got := count(`
+		SELECT COUNT(*)
+		FROM orders
+		WHERE store_id = $1 AND client_order_id = $2`,
+		storeID, noVerifier["client_order_id"],
+	); got != 1 {
+		t.Fatalf("resolved accepted orders=%d, want=1", got)
+	}
+
+	if got := count(`
+		SELECT COUNT(*)
+		FROM orders
+		WHERE store_id = $1 AND client_order_id = $2`,
+		storeID, unknown["client_order_id"],
+	); got != 0 {
+		t.Fatal("owner-rejected submission created an order")
+	}
+
+	// 5. Offline overselling and online stock protection.
+
+	stockProduct := newProduct(
+		"Tracked Stock",
+		"none",
+		10000,
+		true,
+		1,
+	)
+
+	onlineOrder := func(quantity int) *httptest.ResponseRecorder {
+		return call(
+			http.MethodPost,
+			"/pos/orders",
+			cashier,
+			map[string]any{
+				"idempotency_key": "stock-" + uuid.NewString(),
+				"order_type":      "takeaway",
+				"items": []map[string]any{
+					{
+						"product_id": stockProduct,
+						"quantity":   quantity,
+					},
+				},
+			},
+		)
+	}
+
+	requireClientError := func(res *httptest.ResponseRecorder) {
+		t.Helper()
+
+		if res.Code < 400 || res.Code >= 500 {
+			t.Fatalf("expected client rejection, got HTTP %d", res.Code)
+		}
+	}
+
+	requireClientError(onlineOrder(2))
+
+	stockVersion := catalogVersion()
+
+	oversoldOrder := newOrder(func(o map[string]any) {
+		o["catalog_version"] = stockVersion
+		o["items"] = []map[string]any{
+			{"product_id": stockProduct, "quantity": 3},
 		}
 	})
 
-	t.Run("OwnerResolvesTheQueue", func(t *testing.T) {
-		if res := call("GET", "/store/offline-submissions", cashier, nil); res.Code != http.StatusForbidden {
-			t.Fatalf("cashier must not see the review queue, got %d", res.Code)
-		}
-		list := call("GET", "/store/offline-submissions", owner, nil)
-		if list.Code != http.StatusOK || !strings.Contains(list.Body.String(), policyRejected.String()) || !strings.Contains(list.Body.String(), `"device_prefix":"`+prefix+`"`) {
-			t.Fatalf("the queue lists rejected submissions with their device: %d", list.Code)
-		}
-		if res := call("POST", "/store/offline-submissions/"+versionRejected.String()+"/resolve", owner, map[string]any{"decision": "accept"}); res.Code != http.StatusUnprocessableEntity {
-			t.Fatalf("an accept that still fails must be 422, got %d: %s", res.Code, res.Body.String())
-		}
-		res := call("POST", "/store/offline-submissions/"+policyRejected.String()+"/resolve", owner, map[string]any{"decision": "accept", "note": "PIN owner, diterima"})
-		if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "resolved_accepted") || !strings.Contains(res.Body.String(), "order_number") {
-			t.Fatalf("owner accept must create the order: %d: %s", res.Code, res.Body.String())
-		}
-		if res := call("POST", "/store/offline-submissions/"+versionRejected.String()+"/resolve", owner, map[string]any{"decision": "reject"}); res.Code != http.StatusUnprocessableEntity {
-			t.Fatalf("a reject needs a note, got %d", res.Code)
-		}
-		if res := call("POST", "/store/offline-submissions/"+versionRejected.String()+"/resolve", owner, map[string]any{"decision": "reject", "note": "Versi katalog hilang"}); res.Code != http.StatusOK {
-			t.Fatalf("owner reject failed: %d: %s", res.Code, res.Body.String())
-		}
-		if res := call("POST", "/store/offline-submissions/"+versionRejected.String()+"/resolve", owner, map[string]any{"decision": "reject", "note": "lagi"}); res.Code != http.StatusConflict {
-			t.Fatalf("a resolved submission cannot be decided twice, got %d", res.Code)
-		}
-		var audits int
-		inStore(func(tx *sqlx.Tx) error {
-			return tx.GetContext(ctx, &audits, `SELECT COUNT(*) FROM audit_logs WHERE store_id = $1 AND action = 'OFFLINE_ORDER_RESOLVED' AND metadata::jsonb->>'submission_id' IN ($2, $3)`,
-				storeID, policyRejected.String(), versionRejected.String())
-		})
-		if audits != 2 {
-			t.Fatalf("both decisions are audited, got %d", audits)
-		}
+	results := syncOrders(map[string]any{
+		"orders": []any{oversoldOrder},
 	})
 
-	t.Run("OfflineSaleDrivesStockNegative", func(t *testing.T) {
-		// A product of its own with 1 in stock, so parallel tests never see its balance move.
-		res := call("POST", "/catalog/products", owner, map[string]any{"name": "Stok " + prefix, "product_type": "ready_to_serve",
-			"prep_station": "none", "track_stock": true, "stock_quantity": 1,
-			"variants": []map[string]any{{"name": "Reguler", "price": 10000, "is_default": true}}})
-		if res.Code != http.StatusCreated {
-			t.Fatalf("create product failed: %d: %s", res.Code, res.Body.String())
-		}
-		var product struct {
-			ID uuid.UUID `json:"id"`
-		}
-		_ = json.Unmarshal(res.Body.Bytes(), &product)
-		t.Cleanup(func() { call("DELETE", "/catalog/products/"+product.ID.String(), owner, nil) })
-		stockOrder := func(qty int) map[string]any {
-			return map[string]any{"idempotency_key": "stock-" + uuid.NewString(), "order_type": "takeaway", "customer_name": "Online",
-				"items": []map[string]any{{"product_id": product.ID, "quantity": qty}}}
-		}
-		if res := call("POST", "/pos/orders", cashier, stockOrder(2)); res.Code == http.StatusCreated {
-			t.Fatal("online ordering must still refuse short stock (W17)")
+	if len(results) != 1 {
+		t.Fatal("unexpected oversold order result count")
+	}
+
+	oversoldID := acceptedID(results[0], oversoldOrder)
+
+	var balance int
+	var audited string
+
+	get(&balance, `
+		SELECT stock_quantity
+		FROM products
+		WHERE store_id = $1 AND id = $2`,
+		storeID, stockProduct,
+	)
+
+	oversoldLines := count(`
+		SELECT COUNT(*)
+		FROM order_items
+		WHERE store_id = $1
+		  AND order_id = $2
+		  AND oversold`,
+		storeID, oversoldID,
+	)
+
+	get(&audited, `
+		SELECT metadata::jsonb->>'oversold_lines'
+		FROM audit_logs
+		WHERE store_id = $1
+		  AND action = 'OFFLINE_ORDER_SYNCED'
+		  AND reference_id = $2`,
+		storeID, results[0].ClientOrderID.String(),
+	)
+
+	if balance != -2 || oversoldLines != 1 || audited != "1" {
+		t.Fatalf(
+			"stock=%d oversold=%d audited=%q",
+			balance, oversoldLines, audited,
+		)
+	}
+
+	var view struct {
+		Catalog struct {
+			Products []struct {
+				ID        uuid.UUID `json:"id"`
+				Available bool      `json:"available"`
+				Stock     *int      `json:"stock_quantity"`
+			} `json:"products"`
+		} `json:"catalog"`
+	}
+
+	res = call(http.MethodGet, "/device/catalog", deviceAuth, nil)
+	requireStatus(res, http.StatusOK)
+	decode(res, &view)
+
+	found := false
+
+	for _, product := range view.Catalog.Products {
+		if product.ID != stockProduct {
+			continue
 		}
 
-		var current struct {
-			Version string `json:"catalog_version"`
+		found = true
+
+		if product.Available || product.Stock == nil || *product.Stock != -2 {
+			t.Fatal("negative stock must appear unavailable with its actual balance")
 		}
-		_ = json.Unmarshal(call("GET", "/device/catalog", deviceAuth, nil).Body.Bytes(), &current)
-		results := sync(map[string]any{"orders": []any{order(func(o map[string]any) {
-			o["catalog_version"] = current.Version
-			o["items"] = []map[string]any{{"product_id": product.ID, "quantity": 3}}
-		})}})
-		if len(results) != 1 || results[0].Status != "accepted" {
-			t.Fatalf("an offline sale is never refused for stock: %+v", results)
-		}
-		var balance, oversold int
-		var audited string
-		inStore(func(tx *sqlx.Tx) error {
-			if err := tx.GetContext(ctx, &balance, `SELECT stock_quantity FROM products WHERE store_id = $1 AND id = $2`, storeID, product.ID); err != nil {
-				return err
+	}
+
+	if !found {
+		t.Fatal("tracked product missing from device catalog")
+	}
+
+	requireClientError(onlineOrder(1))
+
+	// 6. Local printing must not create duplicate server print jobs.
+
+	res = call(
+		http.MethodPost,
+		"/store/printers",
+		owner,
+		map[string]any{
+			"name":    "Dapur " + suffix,
+			"station": "kitchen",
+		},
+	)
+	requireStatus(res, http.StatusCreated)
+
+	var printer struct {
+		ID uuid.UUID `json:"id"`
+	}
+	decode(res, &printer)
+
+	if printer.ID == uuid.Nil {
+		t.Fatal("empty printer ID")
+	}
+
+	kitchenVersion := catalogVersion()
+
+	kitchenOrder := func(local bool) map[string]any {
+		return newOrder(func(o map[string]any) {
+			o["catalog_version"] = kitchenVersion
+			o["printed_locally"] = local
+			o["items"] = []map[string]any{
+				{"product_id": croissant, "quantity": 1},
 			}
-			if err := tx.GetContext(ctx, &oversold, `SELECT COUNT(*) FROM order_items WHERE store_id = $1 AND order_id = $2 AND oversold`, storeID, *results[0].OrderID); err != nil {
-				return err
-			}
-			return tx.GetContext(ctx, &audited, `SELECT metadata::jsonb->>'oversold_lines' FROM audit_logs WHERE store_id = $1 AND action = 'OFFLINE_ORDER_SYNCED'
-				AND reference_id = $2`, storeID, results[0].ClientOrderID.String())
 		})
-		if balance != -2 || oversold != 1 || audited != "1" {
-			t.Fatalf("stock must go to -2 with the line flagged oversold and audited, got balance=%d oversold=%d audited=%q", balance, oversold, audited)
-		}
-		var view struct {
-			Catalog struct {
-				Products []struct {
-					ID        uuid.UUID `json:"id"`
-					Available bool      `json:"available"`
-					Stock     *int      `json:"stock_quantity"`
-				} `json:"products"`
-			} `json:"catalog"`
-		}
-		_ = json.Unmarshal(call("GET", "/device/catalog", deviceAuth, nil).Body.Bytes(), &view)
-		for _, p := range view.Catalog.Products {
-			if p.ID == product.ID && (p.Available || p.Stock == nil || *p.Stock != -2) {
-				t.Fatalf("a negative balance shows as sold out with its real count: %+v", p)
-			}
-		}
-		if res := call("POST", "/pos/orders", cashier, stockOrder(1)); res.Code == http.StatusCreated {
-			t.Fatal("online ordering must refuse while the balance is negative")
+	}
+
+	localOrder := kitchenOrder(true)
+	serverOrder := kitchenOrder(false)
+
+	printBatch := map[string]any{
+		"orders": []any{localOrder, serverOrder},
+	}
+
+	results = syncOrders(printBatch)
+
+	if len(results) != 2 {
+		t.Fatal("unexpected print batch result count")
+	}
+
+	localID := acceptedID(results[0], localOrder)
+	serverID := acceptedID(results[1], serverOrder)
+
+	// Replaying the batch must not enqueue another print job.
+	replayedPrint := syncOrders(printBatch)
+
+	if len(replayedPrint) != 2 ||
+		acceptedID(replayedPrint[0], localOrder) != localID ||
+		acceptedID(replayedPrint[1], serverOrder) != serverID {
+		t.Fatal("print batch replay changed order identities")
+	}
+
+	printCount := func(orderID uuid.UUID) int {
+		return count(`
+			SELECT COUNT(*)
+			FROM print_jobs
+			WHERE store_id = $1
+			  AND order_id = $2
+			  AND printer_id = $3`,
+			storeID, orderID, printer.ID,
+		)
+	}
+
+	if printCount(localID) != 0 || printCount(serverID) != 1 {
+		t.Fatal("incorrect local/server print job cardinality")
+	}
+
+	// 7. Historical promotion pricing.
+
+	promoProduct := newProduct(
+		"Promo Offline",
+		"none",
+		20000,
+		false,
+		0,
+	)
+
+	res = call(
+		http.MethodPost,
+		"/catalog/promotions",
+		owner,
+		map[string]any{
+			"name":        "Offline 50% " + suffix,
+			"kind":        "percent",
+			"value":       5000,
+			"product_ids": []uuid.UUID{promoProduct},
+		},
+	)
+	requireStatus(res, http.StatusCreated)
+
+	var promo struct {
+		ID uuid.UUID `json:"id"`
+	}
+	decode(res, &promo)
+
+	if promo.ID == uuid.Nil {
+		t.Fatal("empty promotion ID")
+	}
+
+	promoVersion := catalogVersion()
+
+	requireStatus(
+		call(
+			http.MethodPatch,
+			"/catalog/promotions/"+promo.ID.String(),
+			owner,
+			map[string]any{"is_active": false},
+		),
+		http.StatusOK,
+	)
+
+	currentVersion = catalogVersion()
+
+	if currentVersion == promoVersion {
+		t.Fatal("promotion deactivation did not change catalog version")
+	}
+
+	promoOrder := newOrder(func(o map[string]any) {
+		o["catalog_version"] = promoVersion
+		o["items"] = []map[string]any{
+			{"product_id": promoProduct, "quantity": 1},
 		}
 	})
 
-	t.Run("PrintedLocallyIsNotPrintedAgain", func(t *testing.T) {
-		croissant := uuid.MustParse("d0000005-0000-4000-8000-000000000005") // kitchen
-		res := call("POST", "/store/printers", owner, map[string]any{"name": "Dapur " + prefix, "station": "kitchen"})
-		if res.Code != http.StatusCreated {
-			t.Fatalf("create printer failed: %d: %s", res.Code, res.Body.String())
-		}
-		var printer struct {
-			ID uuid.UUID `json:"id"`
-		}
-		_ = json.Unmarshal(res.Body.Bytes(), &printer)
-		// Other tests pay orders in this store: never leave this printer active.
-		t.Cleanup(func() {
-			call("PATCH", "/store/printers/"+printer.ID.String(), owner, map[string]any{"is_active": false})
-		})
-		kitchen := func(local bool) map[string]any {
-			return order(func(o map[string]any) {
-				o["items"] = []map[string]any{{"product_id": croissant, "quantity": 1}}
-				o["printed_locally"] = local
-			})
-		}
-		results := sync(map[string]any{"orders": []any{kitchen(true), kitchen(false)}})
-		if len(results) != 2 || results[0].OrderID == nil || results[1].OrderID == nil {
-			t.Fatalf("both kitchen orders must be accepted: %+v", results)
-		}
-		var local, server int
-		inStore(func(tx *sqlx.Tx) error {
-			q := `SELECT COUNT(*) FROM print_jobs WHERE store_id = $1 AND order_id = $2 AND printer_id = $3`
-			if err := tx.GetContext(ctx, &local, q, storeID, *results[0].OrderID, printer.ID); err != nil {
-				return err
-			}
-			return tx.GetContext(ctx, &server, q, storeID, *results[1].OrderID, printer.ID)
-		})
-		if local != 0 || server != 1 {
-			t.Fatalf("printed_locally skips the server print job (W18): got %d for the local order, %d for the other", local, server)
-		}
+	results = syncOrders(map[string]any{
+		"orders": []any{promoOrder},
 	})
 
-	t.Run("LateOrderAmendsTheClosedShift", func(t *testing.T) {
-		var drawer2 domain.CashDrawer
-		_ = json.Unmarshal(call("POST", "/pos/drawers", owner, map[string]any{"name": "Laci Telat " + prefix}).Body.Bytes(), &drawer2)
-		var shift2 struct {
-			Shift domain.Shift `json:"shift"`
-		}
-		if res := call("POST", "/pos/shifts", owner, map[string]any{"drawer_id": drawer2.ID, "opening_float": 0}); res.Code != http.StatusCreated {
-			t.Fatalf("open shift failed: %d: %s", res.Code, res.Body.String())
-		} else {
-			_ = json.Unmarshal(res.Body.Bytes(), &shift2)
-		}
-		closeShift := func() *httptest.ResponseRecorder {
-			return call("POST", fmt.Sprintf("/pos/shifts/%s/close", shift2.Shift.ID), owner, map[string]any{"counted_cash": 0})
-		}
-		takenAt := time.Now() // taken while the shift is open, synced after it closed
+	if len(results) != 1 {
+		t.Fatal("unexpected promotion sync result count")
+	}
 
-		sync(map[string]any{"orders": []any{}, "pending_shift_ids": []uuid.UUID{shift2.Shift.ID}})
-		if res := closeShift(); res.Code != http.StatusConflict || !strings.Contains(res.Body.String(), "SHIFT_PENDING_OFFLINE_ORDERS") {
-			t.Fatalf("a shift with orders waiting on a device must not close (OF4): %d %s", res.Code, res.Body.String())
-		}
-		sync(map[string]any{"orders": []any{}, "pending_shift_ids": []uuid.UUID{}})
-		if res := closeShift(); res.Code != http.StatusOK {
-			t.Fatalf("close after the device cleared its pending report failed: %d: %s", res.Code, res.Body.String())
-		}
+	promoOrderID := acceptedID(results[0], promoOrder)
 
-		results := sync(map[string]any{"orders": []any{order(func(o map[string]any) {
-			o["shift_id"] = shift2.Shift.ID
-			o["offline_created_at"] = takenAt
-		})}})
-		if len(results) != 1 || results[0].Status != "accepted" {
-			t.Fatalf("a late order still goes to its original shift: %+v", results)
-		}
-		var payShift string
-		inStore(func(tx *sqlx.Tx) error {
-			return tx.GetContext(ctx, &payShift, `SELECT shift_id FROM payments WHERE store_id = $1 AND order_id = $2`, storeID, *results[0].OrderID)
-		})
-		if payShift != shift2.Shift.ID.String() {
-			t.Fatalf("the late payment must land in the closed shift, got %s", payShift)
-		}
-		var z struct {
-			Amended           bool  `json:"amended"`
-			LateOfflineOrders int   `json:"late_offline_orders"`
-			LateOfflineAmount int64 `json:"late_offline_amount"`
-			ExpectedCash      int64 `json:"expected_cash"`
-			CountedCash       int64 `json:"counted_cash"`
-		}
-		res := call("GET", fmt.Sprintf("/pos/shifts/%s/z-report", shift2.Shift.ID), owner, nil)
-		_ = json.Unmarshal(res.Body.Bytes(), &z)
-		if res.Code != http.StatusOK || !z.Amended || z.LateOfflineOrders != 1 || z.LateOfflineAmount <= 0 || z.ExpectedCash != 0 || z.CountedCash != 0 {
-			t.Fatalf("the Z-report must show amended and keep the original close figures: %d %+v", res.Code, z)
-		}
+	var subtotal int64
+
+	get(&subtotal, `
+		SELECT subtotal_amount
+		FROM orders
+		WHERE store_id = $1 AND id = $2`,
+		storeID, promoOrderID,
+	)
+
+	if subtotal != 10000 {
+		t.Fatalf("snapshot promotion subtotal=%d, want=10000", subtotal)
+	}
+
+	// 8. Late orders amend their original closed shift.
+
+	ownerDeviceSession, lateCashierID := login(
+		slug,
+		ownerEmail,
+		device.Credential,
+	)
+
+	lateShift := openShift(
+		ownerDeviceSession,
+		"Laci Telat "+suffix,
+	)
+
+	takenAt := time.Now()
+
+	closeShift := func() *httptest.ResponseRecorder {
+		return call(
+			http.MethodPost,
+			fmt.Sprintf("/pos/shifts/%s/close", lateShift.ID),
+			ownerDeviceSession,
+			map[string]any{"counted_cash": 0},
+		)
+	}
+
+	syncOrders(map[string]any{
+		"orders":            []any{},
+		"pending_shift_ids": []uuid.UUID{lateShift.ID},
 	})
 
-	t.Run("PromotionFollowsTheSnapshot", func(t *testing.T) {
-		res := call("POST", "/catalog/products", owner, map[string]any{"name": "Promo Offline " + prefix, "product_type": "ready_to_serve",
-			"prep_station": "none", "variants": []map[string]any{{"name": "Reguler", "price": 20000, "is_default": true}}})
-		var product struct {
-			ID uuid.UUID `json:"id"`
-		}
-		_ = json.Unmarshal(res.Body.Bytes(), &product)
-		t.Cleanup(func() { call("DELETE", "/catalog/products/"+product.ID.String(), owner, nil) })
-		res = call("POST", "/catalog/promotions", owner, map[string]any{"name": "Offline 50% " + prefix, "kind": "percent", "value": 5000,
-			"product_ids": []uuid.UUID{product.ID}})
-		if res.Code != http.StatusCreated {
-			t.Fatalf("create promotion failed: %d: %s", res.Code, res.Body.String())
-		}
-		var promo struct {
-			ID uuid.UUID `json:"id"`
-		}
-		_ = json.Unmarshal(res.Body.Bytes(), &promo)
-		var served struct {
-			Version string `json:"catalog_version"`
-		}
-		_ = json.Unmarshal(call("GET", "/device/catalog", deviceAuth, nil).Body.Bytes(), &served)
-		// The owner ends the promotion before the device syncs: the order keeps the price it was sold at (X3).
-		call("PATCH", "/catalog/promotions/"+promo.ID.String(), owner, map[string]any{"is_active": false})
+	res = closeShift()
+	requireStatus(res, http.StatusConflict)
 
-		results := sync(map[string]any{"orders": []any{order(func(o map[string]any) {
-			o["catalog_version"] = served.Version
-			o["items"] = []map[string]any{{"product_id": product.ID, "quantity": 1}}
-		})}})
-		if len(results) != 1 || results[0].Status != "accepted" {
-			t.Fatalf("the offline order must be accepted: %+v", results)
-		}
-		var subtotal int64
-		inStore(func(tx *sqlx.Tx) error {
-			return tx.GetContext(ctx, &subtotal, `SELECT subtotal_amount FROM orders WHERE store_id = $1 AND id = $2`, storeID, *results[0].OrderID)
-		})
-		if subtotal != 10000 {
-			t.Fatalf("the snapshot promotion must price the offline order (Rp10.000), got %d", subtotal)
-		}
+	if !strings.Contains(res.Body.String(), "SHIFT_PENDING_OFFLINE_ORDERS") {
+		t.Fatal("shift closure must reject pending offline transactions")
+	}
+
+	syncOrders(map[string]any{
+		"orders":            []any{},
+		"pending_shift_ids": []uuid.UUID{},
 	})
 
-	t.Run("PINFailuresAndTenantIsolation", func(t *testing.T) {
-		sync(map[string]any{"orders": []any{}, "pin_failures": []any{map[string]any{"user_id": cashierID, "at": time.Now(), "attempts": 5, "locked": true}}})
-		var audits int
-		inStore(func(tx *sqlx.Tx) error {
-			return tx.GetContext(ctx, &audits, `SELECT COUNT(*) FROM audit_logs WHERE store_id = $1 AND action = 'DEVICE_PIN_FAILED' AND reference_id = $2`, storeID, device.ID.String())
-		})
-		if audits != 1 {
-			t.Fatalf("offline PIN failures are audited, got %d", audits)
-		}
-		forged := strings.Replace(device.Credential, storeID.String(), expressID.String(), 1)
-		if res := call("POST", "/device/offline-orders/sync", "Device "+forged, map[string]any{"orders": []any{order(nil)}}); res.Code != http.StatusUnauthorized {
-			t.Fatalf("a credential moved to another store must be 401, got %d", res.Code)
-		}
+	requireStatus(closeShift(), http.StatusOK)
+
+	lateOrder := newOrder(func(o map[string]any) {
+		o["shift_id"] = lateShift.ID
+		o["cashier_id"] = lateCashierID
+		o["offline_created_at"] = takenAt
 	})
+
+	lateBatch := map[string]any{
+		"orders": []any{lateOrder},
+	}
+
+	results = syncOrders(lateBatch)
+
+	if len(results) != 1 {
+		t.Fatal("unexpected late order result count")
+	}
+
+	lateOrderID := acceptedID(results[0], lateOrder)
+
+	replayedLate := syncOrders(lateBatch)
+
+	if len(replayedLate) != 1 ||
+		acceptedID(replayedLate[0], lateOrder) != lateOrderID {
+		t.Fatal("late order replay changed its official identity")
+	}
+
+	var paymentShift string
+	var totalAmount int64
+
+	get(&paymentShift, `
+		SELECT shift_id
+		FROM payments
+		WHERE store_id = $1 AND order_id = $2`,
+		storeID, lateOrderID,
+	)
+
+	get(&totalAmount, `
+		SELECT total_amount
+		FROM orders
+		WHERE store_id = $1 AND id = $2`,
+		storeID, lateOrderID,
+	)
+
+	if paymentShift != lateShift.ID.String() {
+		t.Fatal("late payment was assigned to the wrong shift")
+	}
+
+	var z struct {
+		Amended           bool   `json:"amended"`
+		LateOfflineOrders int    `json:"late_offline_orders"`
+		LateOfflineAmount int64  `json:"late_offline_amount"`
+		ExpectedCash      *int64 `json:"expected_cash"`
+		CountedCash       *int64 `json:"counted_cash"`
+	}
+
+	res = call(
+		http.MethodGet,
+		fmt.Sprintf("/pos/shifts/%s/z-report", lateShift.ID),
+		owner,
+		nil,
+	)
+	requireStatus(res, http.StatusOK)
+	decode(res, &z)
+
+	if !z.Amended ||
+		z.LateOfflineOrders != 1 ||
+		z.LateOfflineAmount != totalAmount ||
+		z.ExpectedCash == nil ||
+		z.CountedCash == nil ||
+		*z.ExpectedCash != 0 ||
+		*z.CountedCash != 0 {
+		t.Fatal("Z-report amendment must preserve original closure figures")
+	}
+
+	// 9. Offline PIN failure audit.
+
+	syncOrders(map[string]any{
+		"orders": []any{},
+		"pin_failures": []any{
+			map[string]any{
+				"user_id":  cashierID,
+				"at":       time.Now(),
+				"attempts": 5,
+				"locked":   true,
+			},
+		},
+	})
+
+	if got := count(`
+		SELECT COUNT(*)
+		FROM audit_logs
+		WHERE store_id = $1
+		  AND action = 'DEVICE_PIN_FAILED'
+		  AND reference_id = $2`,
+		storeID, device.ID.String(),
+	); got != 1 {
+		t.Fatalf("offline PIN failure audits=%d, want=1", got)
+	}
+
+	// 10. Device authorization and tenant isolation.
+
+	forged := strings.Replace(
+		device.Credential,
+		storeID.String(),
+		foreignID.String(),
+		1,
+	)
+
+	// Credentials may not contain a plain-text tenant identifier.
+	if forged == device.Credential {
+		forged += "-tampered"
+	}
+
+	unauthorizedOrder := newOrder(nil)
+
+	for _, authz := range []string{
+		"",
+		"Device " + forged,
+		cashier,
+	} {
+		requireStatus(
+			call(
+				http.MethodPost,
+				"/device/offline-orders/sync",
+				authz,
+				map[string]any{
+					"orders": []any{unauthorizedOrder},
+				},
+			),
+			http.StatusUnauthorized,
+		)
+	}
+
+	if got := count(`
+		SELECT COUNT(*)
+		FROM orders
+		WHERE store_id = $1 AND client_order_id = $2`,
+		storeID, unauthorizedOrder["client_order_id"],
+	); got != 0 {
+		t.Fatal("unauthorized synchronization created an order")
+	}
+
+	if got := count(`
+		SELECT COUNT(*)
+		FROM offline_order_submissions
+		WHERE store_id = $1 AND client_order_id = $2`,
+		storeID, unauthorizedOrder["client_order_id"],
+	); got != 0 {
+		t.Fatal("unauthorized synchronization persisted a submission")
+	}
 }

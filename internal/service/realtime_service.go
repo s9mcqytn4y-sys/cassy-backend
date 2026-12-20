@@ -133,12 +133,12 @@ type WSGrant struct {
 
 func (s *RealtimeService) Redeem(ctx context.Context, ticket string) (*WSGrant, error) {
 	parts := strings.SplitN(ticket, ".", 3)
-	if len(parts) != 3 {
+	if len(parts) != 3 || parts[2] == "" {
 		return nil, ErrInvalidWSTicket
 	}
 	storeID, err1 := uuid.Parse(parts[0])
 	ticketID, err2 := uuid.Parse(parts[1])
-	if err1 != nil || err2 != nil || storeID == uuid.Nil {
+	if err1 != nil || err2 != nil || storeID == uuid.Nil || ticketID == uuid.Nil {
 		return nil, ErrInvalidWSTicket
 	}
 	sum := sha256.Sum256([]byte(parts[2]))

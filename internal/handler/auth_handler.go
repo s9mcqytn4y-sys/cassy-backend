@@ -106,6 +106,10 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	if req.StoreSlug == "" {
 		req.StoreSlug = h.DefaultStoreSlug
 	}
+	if req.StoreSlug == "" && req.Badge == "" {
+		authError(c, http.StatusBadRequest, "INVALID_REQUEST", "Kode toko wajib diisi.")
+		return
+	}
 
 	tokens, err := h.authService.Login(c.Request.Context(), service.LoginInput{
 		StoreSlug:        req.StoreSlug,

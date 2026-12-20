@@ -38,7 +38,7 @@ jobs:
           sha256sum --ignore-missing --check gitleaks_8.24.3_checksums.txt
           sudo tar -xz -C /usr/local/bin -f gitleaks_8.24.3_linux_x64.tar.gz gitleaks
           rm -f gitleaks_8.24.3_*
-          gitleaks git --verbose
+          gitleaks git --redact
 
       - name: Check code formatting (gofmt)
         run: |
@@ -55,6 +55,14 @@ jobs:
 
       - name: Check Go Module Tidy
         run: go mod tidy -diff
+
+      - name: Set up Node for OpenAPI validation
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+
+      - name: Validate OpenAPI 3.1
+        run: npx --yes @redocly/cli@2.97.0 lint --extends=spec docs/Api/OpenApi.yaml
 
       - name: Run Go Vet (Static Analysis)
         run: go vet ./...
@@ -101,30 +109,11 @@ jobs:
     name: PostgreSQL 18 Triple-Role, Migrator CLI, RLS, Direct cassy_app Login & Seed
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    services:
-      redis:
-        image: redis:8-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 5
-      postgres:
-        image: postgres:18-alpine
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: cassy_super_password
-          POSTGRES_DB: cassy_test
-        ports:
-          - 55432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 5
-
+    env:
+      PG_CONTAINER: cassy-ci-pg-${{ github.run_id }}-${{ github.run_attempt }}
+      REDIS_CONTAINER: cassy-ci-redis-${{ github.run_id }}-${{ github.run_attempt }}
+      S3_CONTAINER: cassy-ci-s3-${{ github.run_id }}-${{ github.run_attempt }}
+      CASSY_BACKUP_ENGINE: podman
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -135,35 +124,32 @@ jobs:
           go-version-file: 'go.mod'
           cache: true
 
-      - name: Install PostgreSQL Client
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq postgresql-client
-
-      - name: Bootstrap Non-Superuser Roles (cassy_migrator, cassy_app & cassy_backup)
+      - name: Start disposable PostgreSQL and Redis with Podman
         env:
-          PGHOST: localhost
-          PGPORT: "55432"
-          PGPASSWORD: cassy_super_password
+          GH_TOKEN: ${{ github.token }}
         run: |
-          psql -v ON_ERROR_STOP=1 -U postgres -d cassy_test <<'EOSQL'
-          CREATE ROLE cassy_migrator WITH LOGIN PASSWORD 'cassy_migrator_password' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
-          CREATE ROLE cassy_app WITH LOGIN PASSWORD 'cassy_app_password' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
-          CREATE ROLE cassy_backup WITH LOGIN PASSWORD NULL NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS;
-          CREATE ROLE mycaffe_migrator NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
-          CREATE ROLE mycaffe_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
-          GRANT ALL PRIVILEGES ON DATABASE cassy_test TO cassy_migrator;
-          ALTER SCHEMA public OWNER TO cassy_migrator;
-          GRANT ALL ON SCHEMA public TO cassy_migrator;
-          GRANT CONNECT ON DATABASE cassy_test TO cassy_app;
-          GRANT USAGE ON SCHEMA public TO cassy_app;
-          GRANT cassy_app TO cassy_migrator WITH INHERIT FALSE, SET TRUE;
-          GRANT mycaffe_migrator TO cassy_migrator WITH INHERIT FALSE, SET TRUE;
-          GRANT cassy_app TO cassy_migrator WITH INHERIT FALSE, SET TRUE;
-          GRANT CONNECT ON DATABASE cassy_test TO cassy_backup;
-          GRANT pg_read_all_data TO cassy_backup;
-          CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
-          EOSQL
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq podman postgresql-client
+          init_script="$RUNNER_TEMP/InitCassyRoles.sh"
+          gh api 'repos/s9mcqytn4y-sys/cassy-podman/contents/Postgres/InitCassyRoles.sh?ref=7f1ff302568bb2de410ff858ecc8b9b70de759d5' \
+            --jq '.content' | base64 --decode > "$init_script"
+          printf 'INIT_SCRIPT=%s\n' "$init_script" >> "$GITHUB_ENV"
+          podman run -d --name "$PG_CONTAINER" --tmpfs /var/lib/postgresql -p 127.0.0.1:55432:5432 \
+            -v "$init_script:/docker-entrypoint-initdb.d/00-init-cassy.sh:ro" \
+            -e POSTGRES_DB=cassy_test -e POSTGRES_PASSWORD=cassy_super_password \
+            -e DB_MIGRATOR_PASSWORD=cassy_migrator_password -e DB_APP_PASSWORD=cassy_app_password \
+            docker.io/library/postgres:18-alpine
+          podman run -d --name "$REDIS_CONTAINER" -p 127.0.0.1:6379:6379 docker.io/library/redis:8-alpine
+          for _ in {1..60}; do
+            if PGPASSWORD=cassy_migrator_password psql -h 127.0.0.1 -p 55432 -U cassy_migrator -d cassy_test -c 'SELECT 1' >/dev/null 2>&1 &&
+              [ "$(podman exec "$REDIS_CONTAINER" redis-cli PING)" = PONG ]; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "PostgreSQL or Redis did not become ready." >&2
+          exit 1
 
       - name: Apply Initial Schema Migration via Go Migrator CLI (as Non-Superuser cassy_migrator)
         env:
@@ -172,7 +158,8 @@ jobs:
           DB_APP_USER: cassy_app
           DB_APP_PASSWORD: cassy_app_password
         run: |
-          go run ./cmd/migrate -action=up
+          go build -o "$RUNNER_TEMP/cassy-migrate" ./cmd/migrate
+          "$RUNNER_TEMP/cassy-migrate" -action=up
 
       - name: Verify Schema Constraints, RLS Isolation, Triggers & No-DELETE Ledgers
         env:
@@ -185,16 +172,9 @@ jobs:
           APP_ENV: test
           DATABASE_URL: postgres://cassy_migrator:cassy_migrator_password@localhost:55432/cassy_test?sslmode=disable
         run: |
-          go run ./cmd/migrate -action=down
-          go run ./cmd/migrate -action=down
-          go run ./cmd/migrate -action=down
-          go run ./cmd/migrate -action=down
-          go run ./cmd/migrate -action=down
-          go run ./cmd/migrate -action=down
-          go run ./cmd/migrate -action=down
-          go run ./cmd/migrate -action=down
-          go run ./cmd/migrate -action=down
-          go run ./cmd/migrate -action=down
+          for _ in {1..10}; do
+            "$RUNNER_TEMP/cassy-migrate" -action=down
+          done
 
       - name: Re-apply Migration & Verify Idempotent Up
         env:
@@ -203,8 +183,8 @@ jobs:
           DB_APP_USER: cassy_app
           DB_APP_PASSWORD: cassy_app_password
         run: |
-          go run ./cmd/migrate -action=up
-          go run ./cmd/migrate -action=up
+          "$RUNNER_TEMP/cassy-migrate" -action=up
+          "$RUNNER_TEMP/cassy-migrate" -action=up
 
       - name: Test Idempotent Seed Execution via Go Migrator CLI (Run Twice)
         env:
@@ -216,7 +196,7 @@ jobs:
           psql -h localhost -p 55432 -U cassy_migrator -d cassy_test -c "TRUNCATE stores CASCADE;"
 
           echo "Executing Zero-Tenant Global Reference Seed (platform_reference.sql)..."
-          go run ./cmd/migrate -action=seed -seed-file=db/seeds/platform_reference.sql
+          "$RUNNER_TEMP/cassy-migrate" -action=seed -seed-file=db/seeds/platform_reference.sql
           ZERO_TENANT_COUNT=$(psql -h localhost -p 55432 -U cassy_migrator -d cassy_test -t -A -c "SELECT COUNT(*) FROM stores;")
           if [ "$ZERO_TENANT_COUNT" != "0" ]; then
             echo "Expected 0 dummy stores in db/seeds/platform_reference.sql, got $ZERO_TENANT_COUNT"
@@ -224,8 +204,8 @@ jobs:
           fi
 
           echo "Executing Active Single-Tenant Seed (development.sql - Idempotency Check)..."
-          go run ./cmd/migrate -action=seed -seed-file=db/seeds/development.sql
-          go run ./cmd/migrate -action=seed -seed-file=db/seeds/development.sql
+          "$RUNNER_TEMP/cassy-migrate" -action=seed -seed-file=db/seeds/development.sql
+          "$RUNNER_TEMP/cassy-migrate" -action=seed -seed-file=db/seeds/development.sql
           DEV_STORE_COUNT=$(psql -h localhost -p 55432 -U cassy_migrator -d cassy_test -t -A -c "SELECT COUNT(*) FROM stores;")
           DEV_USER_COUNT=$(psql -h localhost -p 55432 -U cassy_migrator -d cassy_test -t -A -c "SELECT COUNT(*) FROM users;")
           if [ "$DEV_STORE_COUNT" != "1" ] || [ "$DEV_USER_COUNT" != "4" ]; then
@@ -233,10 +213,10 @@ jobs:
             exit 1
           fi
           psql -h localhost -p 55432 -U cassy_migrator -d cassy_test -c "TRUNCATE stores, users CASCADE;"
-          go run ./cmd/migrate -action=seed -seed-file=db/seeds/platform_reference.sql
+          "$RUNNER_TEMP/cassy-migrate" -action=seed -seed-file=db/seeds/platform_reference.sql
 
           echo "Executing Automated Test Fixtures Seed (Run 1)..."
-          go run ./cmd/migrate -action=seed -seed-file=db/seeds/test_fixtures.sql
+          "$RUNNER_TEMP/cassy-migrate" -action=seed -seed-file=db/seeds/test_fixtures.sql
 
           echo "Capturing row counts after first seed..."
           STORE_COUNT_BEFORE=$(psql -h localhost -p 55432 -U cassy_migrator -d cassy_test -t -A -c "SELECT COUNT(*) FROM stores;")
@@ -245,7 +225,7 @@ jobs:
           SPLIT_COUNT_BEFORE=$(psql -h localhost -p 55432 -U cassy_migrator -d cassy_test -t -A -c "SELECT COUNT(*) FROM payment_splits;")
 
           echo "Executing Automated Test Fixtures Seed (Run 2 - Idempotency Verification)..."
-          go run ./cmd/migrate -action=seed -seed-file=db/seeds/test_fixtures.sql
+          "$RUNNER_TEMP/cassy-migrate" -action=seed -seed-file=db/seeds/test_fixtures.sql
 
           echo "Verifying row stability after second seed..."
           STORE_COUNT_AFTER=$(psql -h localhost -p 55432 -U cassy_migrator -d cassy_test -t -A -c "SELECT COUNT(*) FROM stores;")
@@ -278,26 +258,27 @@ jobs:
 
       - name: Backup to S3 (R2 stand-in) and Restore Drill Round-Trip
         env:
+          APP_ENV: test
+          BACKUP_ALLOW_INSECURE_ENDPOINT: "true"
           R2_ENDPOINT: http://127.0.0.1:9090
           R2_BACKUP_BUCKET: cassy-backups
           R2_BACKUP_PREFIX: backups
           AWS_ACCESS_KEY_ID: ci-not-a-secret
           AWS_SECRET_ACCESS_KEY: ci-not-a-secret
           AWS_DEFAULT_REGION: us-east-1
-          BACKUP_ENCRYPTION_PASSPHRASE: ci-only-throwaway-passphrase
+          AWS_CONFIG_FILE: ${{ runner.temp }}/cassy-aws-config
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          BACKUP_ENCRYPTION_PASSPHRASE: qa-encryption-fixture-used-only-with-s3mock
           METRICS_TEXTFILE_DIR: ${{ runner.temp }}/textfile
         run: |
           set -euo pipefail
           mkdir -p "$METRICS_TEXTFILE_DIR"
-          # Self-hosted runners are reused: unique container name, always removed.
-          docker rm -f s3mock-ci >/dev/null 2>&1 || true
-          trap "docker rm -f s3mock-ci >/dev/null 2>&1 || true" EXIT
-          docker run -d --name s3mock-ci -p 127.0.0.1:9090:9090 adobe/s3mock:4.7.0
+          podman run -d --name "$S3_CONTAINER" -p 127.0.0.1:9090:9090 docker.io/adobe/s3mock:4.7.0
           aws configure set default.s3.addressing_style path
-          for i in $(seq 1 60); do curl -sf http://127.0.0.1:9090/ >/dev/null && break; sleep 1; done
+          curl -fsS --retry 45 --retry-delay 1 --retry-all-errors --max-time 3 http://127.0.0.1:9090/ >/dev/null
           aws --endpoint-url "$R2_ENDPOINT" s3 mb "s3://$R2_BACKUP_BUCKET"
-          # The job service container itself; other postgres:18-alpine containers on the host (the demo) are never touched.
-          PG="${{ job.services.postgres.id }}"
+          PG="$PG_CONTAINER"
 
           # Two backups of the integration-test database: both land in hourly/, only the first is promoted.
           DB_CONTAINER="$PG" DB_NAME=cassy_test ./scripts/backup/BackupToR2.sh
@@ -308,7 +289,7 @@ jobs:
 
           # Drill: restore the newest backup into a throwaway PG18, prove cassy_app can read it, compare with the source.
           SOURCE_CONTAINER="$PG" SOURCE_DB=cassy_test ./scripts/backup/InvokeRestoreDrill.sh | tee drill.log
-          grep -q '^RESULT PASS' drill.log
+          grep -Eq '^RESULT[[:space:]:]+PASS' drill.log
 
           # Both scripts leave textfile metrics for the backup/drill freshness alerts.
           grep -E '^cassy_backup_last_success_timestamp_seconds [0-9]+$' "$METRICS_TEXTFILE_DIR/backup.prom"
@@ -319,4 +300,11 @@ jobs:
                ./scripts/backup/RestoreFromR2.sh; then
             echo "Restore guard did not block a production-named database." >&2
             exit 1
+          fi
+
+      - name: Remove disposable Podman services
+        if: always()
+        run: |
+          if command -v podman >/dev/null; then
+            podman rm --force --ignore "$PG_CONTAINER" "$REDIS_CONTAINER" "$S3_CONTAINER"
           fi

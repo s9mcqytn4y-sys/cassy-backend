@@ -108,17 +108,11 @@ func (g *pinGuard) verifyOwner(ctx context.Context, tx *sqlx.Tx, actor *Authenti
 	storeID := actor.Staff.Store.ID
 	now := g.nowFunc().UTC()
 
-	actorFailures, storeFailures, err := g.countOwnerPINFailures(ctx, tx, storeID, actor.Staff.UserID, now)
-	if err != nil {
+	if err := g.checkOwnerPINBudget(ctx, tx, storeID, actor.Staff.UserID, now); err != nil {
+		if errors.Is(err, ErrOwnerPINStoreLimit) || errors.Is(err, ErrPINAttemptsExceeded) {
+			auth.BurnPINVerification(pin)
+		}
 		return uuid.Nil, err
-	}
-	if storeFailures >= g.storeLimit() {
-		auth.BurnPINVerification(pin)
-		return uuid.Nil, ErrOwnerPINStoreLimit
-	}
-	if actorFailures >= g.maxFailures {
-		auth.BurnPINVerification(pin)
-		return uuid.Nil, ErrPINAttemptsExceeded
 	}
 
 	owners, err := g.repo.ListActiveApprovers(ctx, tx, storeID)
@@ -155,6 +149,20 @@ func (g *pinGuard) verifyOwner(ctx context.Context, tx *sqlx.Tx, actor *Authenti
 
 func (g *pinGuard) storeLimit() int { return ownerPINStoreFactor * g.maxFailures }
 
+func (g *pinGuard) checkOwnerPINBudget(ctx context.Context, tx *sqlx.Tx, storeID, actorID uuid.UUID, now time.Time) error {
+	actorFailures, storeFailures, err := g.countOwnerPINFailures(ctx, tx, storeID, actorID, now)
+	if err != nil {
+		return err
+	}
+	if storeFailures >= g.storeLimit() {
+		return ErrOwnerPINStoreLimit
+	}
+	if actorFailures >= g.maxFailures {
+		return ErrPINAttemptsExceeded
+	}
+	return nil
+}
+
 // countOwnerPINFailures counts OWNER_PIN_FAILED audits in the lockout window for one actor and the store.
 func (g *pinGuard) countOwnerPINFailures(ctx context.Context, tx *sqlx.Tx, storeID, actorID uuid.UUID, now time.Time) (actor, store int, err error) {
 	var counts struct {
@@ -179,8 +187,20 @@ func (g *pinGuard) resetCounter(ctx context.Context, tx *sqlx.Tx, user *domain.U
 }
 
 func (g *pinGuard) recordFailure(ctx context.Context, tx *sqlx.Tx, storeID uuid.UUID, f *pinFailure) error {
-	now := g.nowFunc().UTC()
 	actorID := f.actorID
+	if f.ownerPIN {
+		// Verification ran in the rolled-back transaction. Recheck the budget while
+		// holding the store lock so another failure cannot claim the same slot.
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('owner_pin:' || $1::text, 0))`, storeID); err != nil {
+			return fmt.Errorf("lock owner PIN budget: %w", err)
+		}
+	}
+	now := g.nowFunc().UTC()
+	if f.ownerPIN {
+		if err := g.checkOwnerPINBudget(ctx, tx, storeID, actorID, now); err != nil {
+			return err
+		}
+	}
 	for _, userID := range f.userIDs {
 		user, err := g.repo.GetUserByIDForUpdate(ctx, tx, storeID, userID)
 		if err != nil {

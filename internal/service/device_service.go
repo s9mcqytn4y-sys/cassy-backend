@@ -278,8 +278,9 @@ func (s *DeviceService) RevokeDevice(ctx context.Context, actor *AuthenticatedSt
 			return nil
 		}
 		now := s.nowFunc().UTC()
-		d.RevokedAt = &now
-		if _, err := tx.ExecContext(ctx, `UPDATE devices SET revoked_at = $3, revoked_by = $4, updated_at = $3 WHERE store_id = $1 AND id = $2`,
+		if err := tx.GetContext(ctx, &d.RevokedAt, `UPDATE devices
+			SET revoked_at = $3, revoked_by = $4, updated_at = $3
+			WHERE store_id = $1 AND id = $2 RETURNING revoked_at`,
 			storeID, id, now, actor.Staff.UserID); err != nil {
 			return err
 		}

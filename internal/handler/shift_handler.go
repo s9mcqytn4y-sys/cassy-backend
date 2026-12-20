@@ -48,7 +48,7 @@ func writeShiftServiceError(c *gin.Context, err error) {
 		authError(c, http.StatusForbidden, "FORBIDDEN", "Peran Anda tidak diizinkan melakukan aksi ini.")
 	case errors.Is(err, service.ErrInvalidSession):
 		authError(c, http.StatusUnauthorized, "SESSION_INVALID", "Sesi tidak valid. Silakan masuk kembali.")
-	case errors.Is(err, service.ErrCatalogNotFound):
+	case errors.Is(err, service.ErrCatalogNotFound), errors.Is(err, service.ErrShiftReportNotFound):
 		authError(c, http.StatusNotFound, "NOT_FOUND", "Data laci atau shift tidak ditemukan.")
 	default:
 		log.Printf("[API] request_id=%s %s %s error: %v", c.GetString(RequestIDHeader), c.Request.Method, c.FullPath(), err)
