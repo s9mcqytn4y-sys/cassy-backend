@@ -502,7 +502,7 @@ configure_container_target() {
         --no-password
     )
 
-    log "Docker restore target resolved: ${DB_CONTAINER}"
+    log "Container restore target resolved: ${DB_CONTAINER}"
 }
 
 configure_host_target() {
@@ -1146,23 +1146,9 @@ filter_archive_list() {
     # unrelated archive objects.
 
     awk '
-        /^[0-9]+;/ {
-            if ($4 == "EXTENSION") {
-                next
-            }
-
-            if (
-                $4 == "COMMENT" &&
-                $5 == "-" &&
-                $6 == "EXTENSION"
-            ) {
-                next
-            }
-        }
-
-        {
-            print
-        }
+        /^[0-9]+;/ && $4 == "EXTENSION" { next }
+        /^[0-9]+;/ && $4 == "COMMENT" && $5 == "-" && $6 == "EXTENSION" { next }
+        { print }
     ' "${LIST_FILE}" > "${FILTERED_LIST_FILE}"
 
     [[ -s "${FILTERED_LIST_FILE}" ]] ||
